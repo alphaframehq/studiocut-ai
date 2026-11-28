@@ -32,7 +32,7 @@
       your timeline.</p>
       <p class="status" role="status"><strong>Development status:</strong> Version 0.1.0
       is unreleased. No installers have been published yet. The app has launched and
-      stayed alive on a Windows CI runner (see the screenshots below), but no person
+      stayed alive on a Windows CI runner (see the screenshot below), but no person
       has run it yet, and macOS and Linux are still unverified. This page describes
       what is being built &mdash; not what you can download today.</p>
       <div class="hero-actions">
@@ -110,10 +110,8 @@
             <li>Local-first by design: media and projects stay on your machine.</li>
             <li>An offline licence gates only AI Director proposals and export. Editing,
             import and transcription work unlicensed.</li>
-            <li>Known limits: the app has run on a Windows CI runner, but no person has run
-            it yet, and macOS and Linux are still unverified on real hardware; no autosave
-            yet &mdash; save explicitly; one export job at a time; a maximum of 128 clips
-            per render.</li>
+            <li>Known limits: no autosave yet &mdash; save explicitly; one export job at a
+            time; a maximum of 128 clips per render.</li>
           </ul>
         </article>
       </div>
@@ -123,7 +121,7 @@
   <section id="screenshots" class="section section-alt">
     <div class="wrap">
       <h2>Screenshots</h2>
-      <p>Real screenshots of the running application, captured by the Windows CI smoke
+      <p>A real screenshot of the running application, captured by the Windows CI smoke
       test (GitHub Actions run 46153145807) on 28 November 2026. The app was launched
       from the release build on a <code>windows-latest</code> runner and stayed alive for
       the full 20-second check. No mock-up or generated image is shown as a screenshot
@@ -136,13 +134,6 @@
         Setup Check panel at the bottom right reports FFmpeg and FFprobe as found (the
         bundled sidecars); whisper-cli is marked missing because no whisper binary is
         configured on the CI runner &mdash; local transcription is optional.</figcaption>
-      </figure>
-      <figure class="screenshot">
-        <img src="screenshots/screenshot-01-main-window.png" alt="StudioCut AI main window on Windows, two seconds after launch" width="1024" height="768" loading="lazy">
-        <figcaption>The same window two seconds after launch. The webview has not painted
-        yet, so the window is blank white. This is first-launch behaviour on this runner,
-        not a failure: the smoke test waits for the window to appear and takes the rendered
-        screenshot after the interface has loaded.</figcaption>
       </figure>
     </div>
   </section>
