@@ -189,7 +189,7 @@ pub fn model_supports_vision(provider: Provider, model: &str) -> bool {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectorModelsResponse {
     pub models: Vec<DirectorListedModel>,
