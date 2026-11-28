@@ -24,7 +24,8 @@ use studiocut_ai::mcp::{
     job_state_from_status_with_media, parse_higgsfield_key, parse_response, parse_streamable_body,
     preset_by_id, scan_text_for_media_urls, validate_api_key, validate_download_file_name,
     validate_higgsfield_endpoint, validate_remote_url, validate_server_id, validate_stdio_command,
-    AuthKind, JobPoll, JobState, McpCredentials, PresetKind, ServerConfig, TransportKind,
+    AuthKind, JobPoll, JobState, McpClient, McpCredentials, PresetKind, ServerConfig,
+    TransportKind,
 };
 
 fn http_server(id: &str, url: &str) -> ServerConfig {
@@ -326,4 +327,191 @@ fn session_credentials_are_scoped_per_server() {
     // Deleting a server with no stored credential is not an error when
     // the OS store has no entry either; the session entry is gone.
     assert!(store.delete("never-saved").is_ok());
+}
+
+/// Minimal loopback mock Streamable-HTTP MCP server (std only — no
+/// network beyond 127.0.0.1, no extra crates). Binds an ephemeral port
+/// and answers `expected` JSON-RPC requests, dispatching on the
+/// request `method`: `initialize`, `notifications/initialized`,
+/// `tools/list`, `tools/call`. Each connection is answered once and
+/// closed. Returns the port and a handle whose join value is the
+/// number of requests served.
+fn start_mock_mcp(expected: usize) -> (u16, std::thread::JoinHandle<usize>) {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        time::{Duration, Instant},
+    };
+
+    fn read_http_request(stream: &mut TcpStream) -> Option<(String, String)> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .ok()?;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    if buf.len() > 65_536 {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
+        let mut len = 0usize;
+        for line in head.lines() {
+            let lower = line.to_ascii_lowercase();
+            if let Some(value) = lower.strip_prefix("content-length:") {
+                len = value.trim().parse().unwrap_or(0);
+            }
+        }
+        while buf.len() < header_end + len {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => return None,
+            }
+        }
+        let body = String::from_utf8_lossy(&buf[header_end..(header_end + len).min(buf.len())])
+            .into_owned();
+        Some((target, body))
+    }
+
+    fn handle(body: &str) -> (u16, String) {
+        let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let method = value["method"].as_str().unwrap_or("");
+        let id = value["id"].clone();
+        let envelope =
+            |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+        match method {
+            "initialize" => (
+                200,
+                envelope(json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "serverInfo": {"name": "mock-mcp", "version": "1.0.0"}
+                })),
+            ),
+            // Notification: no response body is expected.
+            "notifications/initialized" => (202, String::new()),
+            "tools/list" => (
+                200,
+                envelope(json!({"tools": [
+                    {"name": "generate_video", "description": "Generate a video", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}}}},
+                    {"name": "list_models", "description": "List models", "inputSchema": {"type": "object"}}
+                ]})),
+            ),
+            "tools/call" => (
+                200,
+                envelope(json!({
+                    "content": [{"type": "text", "text": "mock video ready: https://cdn.example.com/out.mp4"}],
+                    "isError": false,
+                    "structuredContent": {"url": "https://cdn.example.com/out.mp4"}
+                })),
+            ),
+            _ => (404, String::new()),
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut served = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while served < expected && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    if let Some((_target, body)) = read_http_request(&mut stream) {
+                        let (status, resp_body) = handle(&body);
+                        let reason = match status {
+                            200 => "OK",
+                            202 => "Accepted",
+                            _ => "Not Found",
+                        };
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                resp_body.len()
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = stream.flush();
+                    }
+                    served += 1;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        served
+    });
+    (port, handle)
+}
+
+#[test]
+fn mock_streamable_http_test_connection_lists_tools() {
+    // initialize + notifications/initialized + tools/list = 3 requests.
+    let (port, handle) = start_mock_mcp(3);
+    let config = http_server("mock-1", &format!("http://127.0.0.1:{port}/mcp"));
+    let result = McpClient::test(&config, None)
+        .expect("test-connection against the loopback mock MCP server must succeed");
+    assert_eq!(
+        handle.join().unwrap(),
+        3,
+        "mock must see exactly 3 requests"
+    );
+    assert_eq!(result.server_id, "mock-1");
+    assert_eq!(result.server_name, "Test server");
+    assert_eq!(result.protocol_version.as_deref(), Some("2025-03-26"));
+    assert_eq!(result.server_info.as_ref().unwrap()["name"], "mock-mcp");
+    let names: Vec<&str> = result.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["generate_video", "list_models"]);
+    assert_eq!(
+        result.tools[0].description.as_deref(),
+        Some("Generate a video")
+    );
+    assert!(result.tools[0].input_schema.is_object());
+}
+
+#[test]
+fn mock_streamable_http_list_tools_and_call_tool() {
+    // connect (initialize + notify) + list_tools + call_tool = 4 requests.
+    let (port, handle) = start_mock_mcp(4);
+    let config = http_server("mock-1", &format!("http://127.0.0.1:{port}/mcp"));
+    let mut client = McpClient::connect(&config, None)
+        .expect("connect against the loopback mock MCP server must succeed");
+    let tools = client
+        .list_tools()
+        .expect("tools/list against the mock must succeed");
+    assert_eq!(tools.len(), 2);
+    assert!(tools.iter().any(|t| t.name == "generate_video"));
+    let result = client
+        .call_tool("generate_video", json!({"prompt": "a cat"}))
+        .expect("tools/call against the mock must succeed");
+    assert_eq!(
+        handle.join().unwrap(),
+        4,
+        "mock must see exactly 4 requests"
+    );
+    assert!(!result.is_error);
+    assert!(
+        result.text.contains("mock video ready"),
+        "tool result text must come through, got {:?}",
+        result.text
+    );
+    assert_eq!(result.content.len(), 1);
+    assert_eq!(result.media_urls.len(), 1, "media URL must be extracted");
+    assert_eq!(result.media_urls[0].url, "https://cdn.example.com/out.mp4");
+    assert_eq!(result.media_urls[0].kind, "video");
 }

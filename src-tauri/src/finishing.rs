@@ -23,6 +23,7 @@ pub struct Finishing {
     pub denoise: bool,
     pub level: bool,
     pub role: String,
+    #[serde(alias = "auto_duck")]
     pub auto_duck: bool,
     pub gain: f64,
 }
