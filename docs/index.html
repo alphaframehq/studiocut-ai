@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StudioCut AI — Local-first video editor with an AI Director</title>
+<meta name="description" content="StudioCut AI is a local-first, desktop video editor with an AI Director. Your media stays on your machine. Version 0.1.0 is unreleased; no installers have been published yet.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="wrap header-inner">
+    <a class="brand" href="#top">StudioCut <span>AI</span></a>
+    <nav class="site-nav" aria-label="Page sections">
+      <a href="#features">Features</a>
+      <a href="#screenshots">Screenshots</a>
+      <a href="#transcription">Transcription</a>
+      <a href="#download">Download</a>
+      <a href="#support">Support</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <div class="wrap">
+      <p class="eyebrow">Local-first video editing &middot; Desktop app</p>
+      <h1>StudioCut AI</h1>
+      <p class="lede">A local-first video editor with an AI Director. Your media stays on
+      your machine &mdash; originals are never copied or uploaded. Describe the edit in
+      plain language, review the proposal, and approve it before anything touches
+      your timeline.</p>
+      <p class="status" role="status"><strong>Development status:</strong> Version 0.1.0
+      is unreleased. No installers have been published yet. The app has launched and
+      stayed alive on a Windows CI runner (see the screenshot below), but no person
+      has run it yet, and macOS and Linux are still unverified. This page describes
+      what is being built &mdash; not what you can download today.</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="https://github.com/alphaframehq/studiocut-ai">View the source on GitHub</a>
+        <a class="btn btn-ghost" href="#download">Release status</a>
+      </div>
+    </div>
+  </section>
+
+  <section id="features" class="section">
+    <div class="wrap">
+      <h2>Features</h2>
+      <p class="section-intro">Everything below reflects the current state of the project
+      in the repository. Where a capability is approximate or heuristic, that is stated
+      plainly.</p>
+
+      <div class="feature-grid">
+        <article class="card">
+          <h3>Edit</h3>
+          <ul>
+            <li>Versioned <code>.studiocut</code> project files with atomic save and reopen,
+            and 50-step session undo.</li>
+            <li>Multi-track video, audio and caption timeline: move, trim, split, ripple
+            delete, mute, solo, lock, linked audio/video clips, zoom, and 0.25&ndash;4&times;
+            speed.</li>
+            <li>Real video preview driven by an audio-master clock.</li>
+            <li>Media import with FFprobe metadata, a SQLite index, thumbnails and
+            waveforms. Originals are referenced by path and fingerprint &mdash; never copied.</li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h3>Understand</h3>
+          <ul>
+            <li>Silence detection and local Whisper transcription, or cloud transcription
+            with your own API key.</li>
+            <li>Kinetic captions in four presets.</li>
+            <li>Speaker turns, beat detection and reframing are heuristics, not machine
+            learning: speaker turns are pause-based hints, beats are energy-based onset
+            detection, and reframing is a centre crop &mdash; no face is detected or tracked.</li>
+            <li>Scopes (waveform, vectorscope, histogram) are approximate &mdash; computed from
+            a sample frame no wider than 320&nbsp;px. Use them as a grading aid, not a
+            broadcast measurement.</li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h3>Direct</h3>
+          <ul>
+            <li>AI Director and Chat-to-Edit: describe the edit in plain language and the
+            Director proposes a single edit decision list, which you review and approve
+            before anything touches the timeline. One undo checkpoint per approval.</li>
+            <li>The AI Director works with your own API keys (bring your own key). There
+            is no built-in key and no cloud account.</li>
+            <li>MCP support is bring-your-own-key: connect your own MCP servers with your
+            own credentials. Keys are stored in the operating system credential manager
+            or session-only memory, never in project files.</li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h3>Finish</h3>
+          <ul>
+            <li>Colour grading, LUTs (.cube), and audio mastering with ducking.</li>
+            <li>Deterministic FFmpeg export (MP4/MOV, 1080p/4K, 24/30/60 fps) with
+            progress, cancel, validation and atomic publish. Existing files are never
+            overwritten.</li>
+            <li>Finishing controls are export-only: the preview does not show grading yet.</li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h3>Privacy &amp; licensing</h3>
+          <ul>
+            <li>Local-first by design: media and projects stay on your machine.</li>
+            <li>An offline licence gates only AI Director proposals and export. Editing,
+            import and transcription work unlicensed.</li>
+            <li>Known limits: no autosave yet &mdash; save explicitly; one export job at a
+            time; a maximum of 128 clips per render.</li>
+          </ul>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section id="screenshots" class="section section-alt">
+    <div class="wrap">
+      <h2>Screenshots</h2>
+      <p>Real screenshots of the running application, captured by the Windows CI smoke
+      test on 28 November 2026. The app was launched from the release build on a
+      <code>windows-latest</code> runner and stayed alive for the full 20-second check.
+      The main-window screenshot is from GitHub Actions run 46153145807; the Settings
+      screenshot is from a later run of the same smoke test (commit
+      <code>3e45d97</code>). No mock-up or generated image is shown as a screenshot
+      of the app.</p>
+      <figure class="screenshot">
+        <img src="screenshots/screenshot-02-after-10s.png" alt="StudioCut AI main window on Windows, fully rendered" width="1024" height="768" loading="lazy">
+        <figcaption>The main window after launch (1024&times;768): the dark studio theme,
+        the &ldquo;Make room for your next story&rdquo; welcome, Create a project and Open
+        project actions, the Media and Project tabs, and the empty Project Library. The
+        Setup Check panel at the bottom right reports FFmpeg and FFprobe as found (the
+        bundled sidecars); whisper-cli is marked missing because no whisper binary is
+        configured on the CI runner &mdash; local transcription is optional.</figcaption>
+      </figure>
+      <figure class="screenshot">
+        <img src="screenshots/screenshot-03-settings.png" alt="StudioCut AI Settings dialog on Windows" width="1024" height="768" loading="lazy">
+        <figcaption>The Settings dialog open over the main window: the API keys tab shows
+        the provider dropdown set to Gemini, the model field
+        (<code>gemini-2.0-flash</code>), the Gemini API key field, and the storage choice
+        between OS credential storage (selected) and session-only memory, with a Save key
+        button. The other tabs are AI &amp; encoding, Transcription, My style and License.
+        Behind the dialog, the main window shows the Setup Check panel reporting FFmpeg
+        and FFprobe as found; whisper-cli is marked missing because no whisper binary is
+        configured on the CI runner.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="transcription" class="section">
+    <div class="wrap">
+      <h2>Transcription models</h2>
+      <p>Local transcription is optional and uses whisper.cpp. Download the prebuilt
+      <code>whisper-cli</code> binary for your platform from the
+      <a href="https://github.com/ggml-org/whisper.cpp/releases">whisper.cpp releases</a>
+      (CPU builds are about 5&ndash;10 MB; CUDA builds are about 700 MB and are only needed
+      for GPU transcription), then download one GGML model file:</p>
+      <div class="table-wrap">
+      <table class="model-table">
+        <thead>
+          <tr><th scope="col">Model</th><th scope="col">Size</th><th scope="col">Best for</th><th scope="col">Download</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>tiny.en</strong> <span class="tag">Recommended</span></td><td>74 MB</td><td>Fastest start; the smallest download</td><td><a href="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin">ggml-tiny.en.bin</a></td></tr>
+          <tr><td>base.en</td><td>141 MB</td><td>Better accuracy, still small</td><td><a href="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin">ggml-base.en.bin</a></td></tr>
+          <tr><td>small.en</td><td>465 MB</td><td>Higher accuracy on longer audio</td><td><a href="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin">ggml-small.en.bin</a></td></tr>
+          <tr><td>medium.en</td><td>1.4 GB</td><td>Near-best accuracy, slower</td><td><a href="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.en.bin">ggml-medium.en.bin</a></td></tr>
+          <tr><td>large-v3</td><td>2.9 GB</td><td>Best accuracy; multilingual</td><td><a href="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin">ggml-large-v3.bin</a></td></tr>
+        </tbody>
+      </table>
+      </div>
+      <p>Start with <code>tiny.en</code>: it is the smallest download and transcribes
+      English well enough to try the feature. Point the app at the binary and the model
+      file in Settings &rarr; Transcription.</p>
+      <p>No download is needed for cloud transcription: set an API key in
+      Settings &rarr; Transcription and the app transcribes through your own provider
+      key. The full setup guide is in
+      <a href="https://github.com/alphaframehq/studiocut-ai/blob/main/SETUP_BINARIES.md">SETUP_BINARIES.md</a>
+      in the repository.</p>
+    </div>
+  </section>
+
+  <section id="download" class="section">
+    <div class="wrap">
+      <h2>Download &amp; release</h2>
+      <p>There is nothing to download yet. Version 0.1.0 is unreleased and no installers
+      have been published. When installers are ready, they will appear on the
+      project&rsquo;s GitHub Releases page:</p>
+      <p><a class="btn btn-primary" href="https://github.com/alphaframehq/studiocut-ai/releases">GitHub Releases &mdash; alphaframehq/studiocut-ai</a></p>
+      <p class="muted">Installers are planned for Linux (.deb), Windows (NSIS/MSI) and
+      macOS (.dmg), built on each platform&rsquo;s native operating system. No installer
+      file names or versions are listed here because none exist yet.</p>
+    </div>
+  </section>
+
+  <section id="support" class="section section-alt">
+    <div class="wrap">
+      <h2>Support the project</h2>
+      <p>StudioCut AI is developed by AlphaFrame. If the project is useful to you, you
+      can support its development:</p>
+      <p><a class="btn btn-gold" href="https://buymeacoffee.com/devnarayan9">Buy Me a Coffee &mdash; buymeacoffee.com/devnarayan9</a></p>
+      <p class="muted">Questions, bug reports and contributions belong on the
+      <a href="https://github.com/alphaframehq/studiocut-ai">GitHub repository</a>.</p>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <p>StudioCut AI &mdash; a local-first video editor with an AI Director.</p>
+    <p><a href="https://github.com/alphaframehq/studiocut-ai">github.com/alphaframehq/studiocut-ai</a>
+    &middot; MIT License &middot; Copyright 2026 AlphaFrame</p>
+    <p class="muted">Version 0.1.0 is unreleased. This site describes work in progress;
+    nothing on this page is a download.</p>
+  </div>
+</footer>
+</body>
+</html>
