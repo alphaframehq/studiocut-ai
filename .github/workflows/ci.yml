@@ -46,11 +46,23 @@ jobs:
             libappindicator3-dev \
             librsvg2-dev \
             patchelf
+      - name: Download whisper fixtures
+        run: |
+          mkdir -p "$RUNNER_TEMP/whisper"
+          curl -sL -o "$RUNNER_TEMP/whisper/ggml-tiny.en.bin" 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin'
+          curl -sL -o "$RUNNER_TEMP/whisper/whisper-bin-ubuntu-x64.tar.gz" 'https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-ubuntu-x64.tar.gz'
+          curl -sL -o "$RUNNER_TEMP/whisper/jfk.wav" 'https://github.com/ggml-org/whisper.cpp/raw/master/samples/jfk.wav'
+          tar xzf "$RUNNER_TEMP/whisper/whisper-bin-ubuntu-x64.tar.gz" -C "$RUNNER_TEMP/whisper"
+          ls -la "$RUNNER_TEMP/whisper" "$RUNNER_TEMP/whisper/whisper-bin-ubuntu-x64" | head -30
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --no-fail-fast
+        env:
+          STUDIOCUT_TEST_WHISPER_CLI: ${{ runner.temp }}/whisper/whisper-bin-ubuntu-x64/whisper-cli
+          STUDIOCUT_TEST_WHISPER_MODEL: ${{ runner.temp }}/whisper/ggml-tiny.en.bin
+          STUDIOCUT_TEST_SPEECH_WAV: ${{ runner.temp }}/whisper/jfk.wav
         timeout-minutes: 30
 
   windows:
@@ -76,6 +88,16 @@ jobs:
           Copy-Item "$env:TEMP/ffmpeg-win64/*/bin/ffmpeg.exe" 'src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe'
           Copy-Item "$env:TEMP/ffmpeg-win64/*/bin/ffprobe.exe" 'src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe'
           Get-ChildItem src-tauri/binaries
+      - name: Download whisper fixtures (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/whisper" | Out-Null
+          Invoke-WebRequest -Uri 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin' -OutFile "$env:RUNNER_TEMP/whisper/ggml-tiny.en.bin"
+          Invoke-WebRequest -Uri 'https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip' -OutFile "$env:RUNNER_TEMP/whisper/whisper-bin-x64.zip"
+          Invoke-WebRequest -Uri 'https://github.com/ggml-org/whisper.cpp/raw/master/samples/jfk.wav' -OutFile "$env:RUNNER_TEMP/whisper/jfk.wav"
+          Expand-Archive -Path "$env:RUNNER_TEMP/whisper/whisper-bin-x64.zip" -DestinationPath "$env:RUNNER_TEMP/whisper" -Force
+          Get-ChildItem "$env:RUNNER_TEMP/whisper/Release" -Name | Select-Object -First 10
       - run: npm ci
       - run: npm run build
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
@@ -83,6 +105,9 @@ jobs:
         env:
           FFMPEG_PATH: ${{ github.workspace }}/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe
           FFPROBE_PATH: ${{ github.workspace }}/src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe
+          STUDIOCUT_TEST_WHISPER_CLI: ${{ runner.temp }}/whisper/Release/whisper-cli.exe
+          STUDIOCUT_TEST_WHISPER_MODEL: ${{ runner.temp }}/whisper/ggml-tiny.en.bin
+          STUDIOCUT_TEST_SPEECH_WAV: ${{ runner.temp }}/whisper/jfk.wav
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --no-fail-fast
         timeout-minutes: 30
       - name: Build Tauri app
