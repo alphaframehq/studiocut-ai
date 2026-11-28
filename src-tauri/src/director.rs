@@ -179,7 +179,7 @@ const RECOMMENDED_DIRECTOR_MODELS: [&str; 7] = [
     "gpt-4o",
     "gpt-4o-mini",
     "claude-sonnet-4-5",
-    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
     "llama-3.3-70b-versatile",
     "openai/gpt-4o",
     "qwen/qwen-2.5-72b-instruct",
