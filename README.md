@@ -12,10 +12,11 @@ there is no built-in key and no cloud account.
 
 > **Status: v0.1.0 is in active development and has not been released.**
 > No installers are published, and no release exists yet. The editor,
-> timeline, transcription, AI Director and FFmpeg export are implemented,
-> but the application has never been run on a real Windows, macOS or Linux
-> desktop — native desktop qualification is still open. See
-> [`PLAN.md`](PLAN.md) for the milestone record and its limits, and
+> timeline, transcription, AI Director and FFmpeg export are implemented.
+> The application has now launched and stayed alive on a Windows CI
+> runner (smoke test, with the screenshots below), but no human has run
+> it yet, and macOS and Linux native desktop qualification is still open.
+> See [`PLAN.md`](PLAN.md) for the milestone record and its limits, and
 > [Known limits](#known-limits) below for the honest list.
 
 ## Features
@@ -105,11 +106,29 @@ presentation state.
 
 ## Screenshots
 
-There are no screenshots yet. The application has never run on a real
-desktop, so no screenshot of the running app exists, and none is shown
-here rather than a mock-up presented as the real thing. A clickable UI
-preview mock-up exists separately from this repository; it is a design
-preview, not the running application.
+Real screenshots of the running application, captured by the Windows CI
+smoke test (GitHub Actions run 46153145807, commit `446505f`) on
+28 November 2026. The app was launched from the release build on a
+`windows-latest` runner and stayed alive for the full 20-second check.
+No mock-up or generated image is shown as a screenshot of the app.
+
+![StudioCut AI main window on Windows, fully rendered](docs/screenshots/screenshot-02-after-10s.png)
+
+The main window after launch (1024×768): the dark studio theme, the
+"Make room for your next story" welcome, Create a project and Open
+project actions, the Media and Project tabs, and the empty Project
+Library. The Setup Check panel at the bottom right reports FFmpeg and
+FFprobe as found (the bundled sidecars); whisper-cli is marked missing
+because no whisper binary is configured on the CI runner — local
+transcription is optional.
+
+![StudioCut AI main window on Windows, two seconds after launch](docs/screenshots/screenshot-01-main-window.png)
+
+The same window two seconds after launch. The webview has not painted
+yet, so the window is blank white. This is first-launch behaviour on
+this runner, not a failure: the smoke test waits for the window to
+appear and takes the rendered screenshot after the interface has
+loaded.
 
 ## Requirements
 
@@ -161,6 +180,31 @@ is no autosave yet — save explicitly.
   captions.
 - **License** — paste a `base64payload.signature` license file to
   activate.
+
+### Transcription models
+
+Local transcription is optional and uses whisper.cpp. Download the
+prebuilt `whisper-cli` binary for your platform from the
+[whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases)
+(CPU builds are about 5–10 MB; CUDA builds are about 700 MB and are
+only needed for GPU transcription), then download one GGML model file:
+
+| Model | Size | Best for | Download |
+|---|---|---|---|
+| **tiny.en** (recommended) | 74 MB | Fastest start; the smallest download | [ggml-tiny.en.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin) |
+| base.en | 141 MB | Better accuracy, still small | [ggml-base.en.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin) |
+| small.en | 465 MB | Higher accuracy on longer audio | [ggml-small.en.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin) |
+| medium.en | 1.4 GB | Near-best accuracy, slower | [ggml-medium.en.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.en.bin) |
+| large-v3 | 2.9 GB | Best accuracy; multilingual | [ggml-large-v3.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin) |
+
+Start with `tiny.en`: it is the smallest download and transcribes
+English well enough to try the feature. Point the app at the binary
+and the model file in Settings → Transcription.
+
+No download is needed for cloud transcription: set an API key in
+Settings → Transcription and the app transcribes through your own
+provider key. See [`SETUP_BINARIES.md`](SETUP_BINARIES.md) for the
+full setup guide.
 
 ## Release
 
@@ -258,9 +302,10 @@ STYLE_GUIDE.md     UI style guide
 
 ## Known limits (honest list)
 
-- No native desktop verification yet on real Windows/macOS/Linux; the
-  app has never been run on a real desktop. Hardware encoding has only
-  been shown to fall back to libx264 on Linux.
+- The app has launched and stayed alive on a Windows CI runner (smoke
+  test; see [Screenshots](#screenshots)), but no human has run it yet,
+  and macOS/Linux native desktop verification is still open. Hardware
+  encoding has only been shown to fall back to libx264 on Linux.
 - v0.1.0 is unreleased; no installers or updates have ever been published
   or served.
 - Finishing controls are export-only; the preview does not show grading yet.
