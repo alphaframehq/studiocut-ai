@@ -9,9 +9,12 @@ pub const HISTORY_LIMIT: usize = 50;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Clip {
     pub id: Uuid,
+    #[serde(alias = "asset_id")]
     pub asset_id: Uuid,
+    #[serde(alias = "link_id")]
     pub link_id: Option<Uuid>,
     pub start: u32,
+    #[serde(alias = "source_in")]
     pub source_in: u32,
     pub duration: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]

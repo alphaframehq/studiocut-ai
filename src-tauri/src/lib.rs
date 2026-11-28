@@ -199,6 +199,97 @@ pub fn save_project(project: &Project, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Set the timeline markers, bumping the revision. Pure logic extracted
+/// from the `set_markers` Tauri command; the command only owns the
+/// workspace lock.
+pub fn set_markers(project: &Project, markers: Vec<Marker>) -> Result<Project, String> {
+    let mut next = project.clone();
+    next.markers = markers;
+    next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
+    next.validate()?;
+    Ok(next)
+}
+
+/// Rename one media asset. Pure logic extracted from the `rename_asset`
+/// Tauri command; the command only owns the workspace lock.
+pub fn rename_asset(project: &Project, asset_id: Uuid, name: String) -> Result<Project, String> {
+    let name = name.trim().to_string();
+    if name.is_empty() || name.encode_utf16().count() > 120 || name.contains('\0') {
+        return Err("Asset name must be 1–120 characters".into());
+    }
+    let mut next = project.clone();
+    let asset = next
+        .assets
+        .iter_mut()
+        .find(|a| a.id == asset_id)
+        .ok_or("Media not found")?;
+    asset.name = name;
+    next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
+    next.validate()?;
+    Ok(next)
+}
+
+/// Remove one media asset, refusing while any clip still references it.
+/// Pure logic extracted from the `remove_asset` Tauri command.
+pub fn remove_asset(project: &Project, asset_id: Uuid) -> Result<Project, String> {
+    if project
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .any(|c| c.asset_id == asset_id)
+    {
+        return Err("Remove the clips that use this media first".into());
+    }
+    let mut next = project.clone();
+    let before = next.assets.len();
+    next.assets.retain(|a| a.id != asset_id);
+    if next.assets.len() == before {
+        return Err("Media not found".into());
+    }
+    next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
+    next.validate()?;
+    Ok(next)
+}
+
+/// Swap an asset for a freshly probed one, keeping the original id (clips
+/// reference it) and import time. Pure logic extracted from the
+/// `relink_asset` Tauri command; the command owns the `import_media` call.
+pub fn relink_asset(
+    project: &Project,
+    asset_id: Uuid,
+    probed: media::Asset,
+) -> Result<Project, String> {
+    let mut next = project.clone();
+    let asset = next
+        .assets
+        .iter_mut()
+        .find(|a| a.id == asset_id)
+        .ok_or("Media not found")?;
+    // Keep the original id (clips reference it) and import time; take
+    // everything else from the fresh probe.
+    let old_id = asset.id;
+    let old_created = asset.created_at;
+    *asset = probed;
+    asset.id = old_id;
+    asset.created_at = old_created;
+    next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
+    next.validate()?;
+    Ok(next)
+}
+
+/// Ids of assets whose source file no longer verifies (moved, renamed,
+/// or changed on disk). Pure logic extracted from the `media_missing`
+/// Tauri command.
+pub fn missing_assets(project: &Project) -> Vec<Uuid> {
+    let mut missing = vec![];
+    for asset in &project.assets {
+        if media::verified_source(asset).is_err() {
+            missing.push(asset.id);
+        }
+    }
+    missing
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,6 @@
 use std::{fs, process::Command};
 use studiocut_ai::{
+    agents,
     analysis::{self, Cut, SilenceSettings},
     create_project, load_project, media, save_project,
     timeline::{self, Clip, History, Track},
@@ -259,4 +260,80 @@ fn linked_ripple_matches_typescript_and_preserves_pairs() {
         analysis::ripple(&project, &[Cut { start: 0, end: 150 }], project.revision).unwrap();
     assert!(whole.tracks.iter().all(|t| t.clips.is_empty()));
     assert!(timeline::replace_tracks(&project, browser.tracks, project.revision).is_ok());
+}
+
+#[test]
+fn real_loudness_measurement_of_sine_tone() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("tone.wav");
+    assert!(Command::new(media::ffmpeg_path())
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.3*sin(2*PI*440*t):s=48000:d=2",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(&input)
+        .status()
+        .unwrap()
+        .success());
+    let asset = media::import_media(&root.path().join("cache"), &input).unwrap();
+    assert!(asset.audio_stream.is_some());
+    let mut project = create_project("Loudness".into(), 1920, 1080, 30).unwrap();
+    project.schema_version = 3;
+    let clip = Clip {
+        id: Uuid::new_v4(),
+        asset_id: asset.id,
+        link_id: None,
+        start: 0,
+        source_in: 0,
+        duration: 60, // 2 s at 30 fps
+        caption: None,
+        effects: None,
+    };
+    let clip_id = clip.id;
+    project.assets.push(asset);
+    project.tracks.push(Track {
+        id: Uuid::new_v4(),
+        name: "Audio".into(),
+        kind: "audio".into(),
+        muted: false,
+        solo: false,
+        locked: false,
+        clips: vec![clip],
+    });
+    project.validate().unwrap();
+
+    let loudness = agents::measure_loudness(&project, clip_id)
+        .expect("loudnorm measurement of a sine tone must succeed");
+    println!(
+        "Sine tone loudness: integrated {} LUFS, gain {} dB (target {} LUFS)",
+        loudness.integrated_lufs, loudness.gain_db, loudness.target_lufs
+    );
+    assert!(
+        loudness.integrated_lufs.is_finite(),
+        "integrated loudness must be finite"
+    );
+    assert!(
+        (-30.0..0.0).contains(&loudness.integrated_lufs),
+        "a 0.3-amplitude sine must measure in a sane range, got {} LUFS",
+        loudness.integrated_lufs
+    );
+    assert_eq!(loudness.target_lufs, agents::TARGET_LUFS);
+    // The gain suggestion is exactly the clamped, 0.1 dB-rounded
+    // distance from the target.
+    let expected_gain =
+        ((agents::TARGET_LUFS - loudness.integrated_lufs).clamp(-12.0, 12.0) * 10.0).round() / 10.0;
+    assert!(
+        (loudness.gain_db - expected_gain).abs() < 1e-9,
+        "gain {} must equal the formula result {expected_gain}",
+        loudness.gain_db
+    );
+    assert!((-12.0..=12.0).contains(&loudness.gain_db));
+    assert!(agents::measure_loudness(&project, Uuid::new_v4()).is_err());
 }
