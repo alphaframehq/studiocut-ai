@@ -7,7 +7,7 @@ type Provider = 'gemini' | 'openai' | 'claude' | 'groq' | 'openrouter' | 'compat
 type LicenseStatus = { fingerprint: string; mode: string; licensed: boolean; license: { name: string; email: string; expiresAt: number | null } | null };
 
 const providers: { id: Provider; label: string; defaultEndpoint: string; defaultModel: string; endpointLabel?: string }[] = [
-  { id: 'gemini', label: 'Gemini', defaultEndpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent', defaultModel: 'gemini-2.0-flash' },
+  { id: 'gemini', label: 'Gemini', defaultEndpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent', defaultModel: 'gemini-3.5-flash-lite' },
   { id: 'openai', label: 'OpenAI', defaultEndpoint: 'https://api.openai.com/v1/chat/completions', defaultModel: 'gpt-4o-mini' },
   { id: 'claude', label: 'Claude', defaultEndpoint: 'https://api.anthropic.com/v1/messages', defaultModel: 'claude-sonnet-4' },
   { id: 'groq', label: 'Groq', defaultEndpoint: 'https://api.groq.com/openai/v1/chat/completions', defaultModel: 'llama-3.3-70b-versatile' },
@@ -15,7 +15,7 @@ const providers: { id: Provider; label: string; defaultEndpoint: string; default
   { id: 'compatible', label: 'OpenAI-compatible', defaultEndpoint: '', defaultModel: 'custom-model', endpointLabel: 'https://your-host/v1/chat/completions' },
   { id: 'ollama', label: 'Local Ollama', defaultEndpoint: 'http://127.0.0.1:11434/api/chat', defaultModel: 'llama3.1', endpointLabel: 'http://127.0.0.1:11434/api/chat' },
   { id: 'bedrock', label: 'AWS Bedrock', defaultEndpoint: '', defaultModel: 'anthropic.claude-3-5-sonnet', endpointLabel: 'https://bedrock-runtime.<region>.amazonaws.com/model/<model>/converse' },
-  { id: 'vertex', label: 'GCP Vertex AI', defaultEndpoint: '', defaultModel: 'gemini-2.0-flash', endpointLabel: 'https://aiplatform.googleapis.com/… endpoint per director docs' },
+  { id: 'vertex', label: 'GCP Vertex AI', defaultEndpoint: '', defaultModel: 'gemini-3.5-flash-lite', endpointLabel: 'https://aiplatform.googleapis.com/… endpoint per director docs' },
 ];
 
 type Tab = 'keys' | 'ai' | 'transcribe' | 'style' | 'license';
