@@ -127,7 +127,14 @@ jobs:
             Save-Screenshot 'screenshots/screenshot-01-main-window.png'
             Start-Sleep -Seconds 10
             Save-Screenshot 'screenshots/screenshot-02-after-10s.png'
-            Start-Sleep -Seconds 8
+            # Best-effort: open the Settings screen for a third screenshot.
+            Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y); [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);' -Name NativeClick -Namespace Win32
+            [Win32.NativeClick]::SetCursorPos(935, 64)
+            [Win32.NativeClick]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+            [Win32.NativeClick]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Seconds 2
+            Save-Screenshot 'screenshots/screenshot-03-settings.png'
+            Start-Sleep -Seconds 6
             $proc.Refresh()
             if ($proc.HasExited) { throw "StudioCut AI exited after its window appeared (exit code $($proc.ExitCode))" }
             Write-Host 'Smoke test passed: app stayed alive 20s after its window appeared'
