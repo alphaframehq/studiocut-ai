@@ -83,11 +83,13 @@ there is no built-in key and no cloud account.
 
 ## Screenshots
 
-A real screenshot of the running application, captured by the Windows CI
-smoke test (GitHub Actions run 46153145807, commit `446505f`) on
-28 November 2026. The app was launched from the release build on a
-`windows-latest` runner and stayed alive for the full 20-second check.
-No mock-up or generated image is shown as a screenshot of the app.
+Real screenshots of the running application, captured by the Windows CI
+smoke test on 28 November 2026. The app was launched from the release
+build on a `windows-latest` runner and stayed alive for the full
+20-second check. The main-window screenshot is from GitHub Actions run
+46153145807 (commit `446505f`); the Settings screenshot is from a later
+run of the same smoke test (commit `3e45d97`). No mock-up or generated
+image is shown as a screenshot of the app.
 
 ![StudioCut AI main window on Windows, fully rendered](docs/screenshots/screenshot-02-after-10s.png)
 
@@ -98,6 +100,18 @@ Library. The Setup Check panel at the bottom right reports FFmpeg and
 FFprobe as found (the bundled sidecars); whisper-cli is marked missing
 because no whisper binary is configured on the CI runner — local
 transcription is optional.
+
+![StudioCut AI Settings dialog on Windows](docs/screenshots/screenshot-03-settings.png)
+
+The Settings dialog open over the main window: the API keys tab shows
+the provider dropdown set to Gemini, the model field
+(`gemini-2.0-flash`), the Gemini API key field, and the storage choice
+between OS credential storage (selected) and session-only memory, with
+a Save key button. The other tabs are AI & encoding, Transcription, My
+style and License. Behind the dialog, the main window shows the Setup
+Check panel reporting FFmpeg and FFprobe as found; whisper-cli is
+marked missing because no whisper binary is configured on the CI
+runner.
 
 ## Transcription models
 
