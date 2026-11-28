@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { native } from './store';
 import { getWhisperBinary, getWhisperModel } from './preferences';
 
-type Setup = { ffmpeg: boolean; ffprobe: boolean; whisperCli: boolean; whisperModel: boolean; detail: string };
+type Setup = { ffmpeg: boolean; ffprobe: boolean; whisperCli: boolean; whisperModel: boolean; detail: string; ffmpegPath: string; ffprobePath: string; ffmpegError: string; ffprobeError: string };
 
 /** First-run setup check (desktop only): are ffmpeg/ffprobe/whisper there? */
 export function SetupCheck() {
@@ -17,16 +17,16 @@ export function SetupCheck() {
     return () => { active = false; };
   }, []);
   if (!native || !status) return null;
-  const rows: [string, boolean, string][] = [
-    ['FFmpeg', status.ffmpeg, 'Needed for import, preview audio and export.'],
-    ['FFprobe', status.ffprobe, 'Needed for media metadata.'],
-    ['whisper-cli', status.whisperCli, 'Needed for local transcription.'],
-    ['Whisper model file', status.whisperModel, 'Set the GGML .bin path in Settings → Transcription.'],
+  const rows: [string, boolean, string, string][] = [
+    ['FFmpeg', status.ffmpeg, 'Needed for import, preview audio and export.', status.ffmpeg ? '' : `Tried ${status.ffmpegPath} — ${status.ffmpegError}`],
+    ['FFprobe', status.ffprobe, 'Needed for media metadata.', status.ffprobe ? '' : `Tried ${status.ffprobePath} — ${status.ffprobeError}`],
+    ['whisper-cli', status.whisperCli, 'Needed for local transcription.', ''],
+    ['Whisper model file', status.whisperModel, 'Set the GGML .bin path in Settings → Transcription.', ''],
   ];
   const allOk = rows.every(([, ok]) => ok);
   return <div className="setup-check" aria-label="First-run setup check">
     <h3>SETUP CHECK · {allOk ? 'READY' : 'ACTION NEEDED'}</h3>
-    <ul>{rows.map(([label, ok, hint]) => <li key={label} className={ok ? '' : 'bad'}>{ok ? '✓' : '✗'} {label}{!ok && <small>{hint} See SETUP_BINARIES.md in the repo.</small>}</li>)}</ul>
+    <ul>{rows.map(([label, ok, hint, extra]) => <li key={label} className={ok ? '' : 'bad'}>{ok ? '✓' : '✗'} {label}{!ok && <small>{hint}{extra ? ` ${extra}.` : ''} See SETUP_BINARIES.md in the repo.</small>}</li>)}</ul>
     <p>{status.detail}</p>
   </div>;
 }

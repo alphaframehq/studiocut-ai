@@ -74,7 +74,9 @@ impl Effects {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Edl {
     pub version: u32,
+    #[serde(alias = "project_id")]
     pub project_id: Uuid,
+    #[serde(alias = "base_revision")]
     pub base_revision: u64,
     pub summary: String,
     pub operations: Vec<Operation>,
@@ -104,43 +106,55 @@ impl Kind {
 )]
 pub enum Operation {
     AddTrack {
+        #[serde(alias = "track_id")]
         track_id: Uuid,
         name: String,
         kind: Kind,
     },
     Insert {
+        #[serde(alias = "track_id")]
         track_id: Uuid,
         clip: Clip,
     },
     Broll {
+        #[serde(alias = "track_id")]
         track_id: Uuid,
         clip: Clip,
     },
     Sfx {
+        #[serde(alias = "track_id")]
         track_id: Uuid,
         clip: Clip,
     },
     Captions {
+        #[serde(alias = "track_id")]
         track_id: Uuid,
         clip: Clip,
     },
     Move {
+        #[serde(alias = "clip_id")]
         clip_id: Uuid,
         start: u32,
     },
     Trim {
+        #[serde(alias = "clip_id")]
         clip_id: Uuid,
         start: u32,
+        #[serde(alias = "source_in")]
         source_in: u32,
         duration: u32,
     },
     Split {
+        #[serde(alias = "clip_id")]
         clip_id: Uuid,
         frame: u32,
+        #[serde(alias = "right_ids")]
         right_ids: Vec<Uuid>,
+        #[serde(alias = "right_link_id")]
         right_link_id: Option<Uuid>,
     },
     Delete {
+        #[serde(alias = "clip_id")]
         clip_id: Uuid,
     },
     Ripple {
@@ -148,26 +162,32 @@ pub enum Operation {
         end: u32,
     },
     JCut {
+        #[serde(alias = "clip_id")]
         clip_id: Uuid,
         frames: u32,
     },
     LCut {
+        #[serde(alias = "clip_id")]
         clip_id: Uuid,
         frames: u32,
     },
     Zoom {
+        #[serde(alias = "clip_id")]
         clip_id: Uuid,
         keys: Vec<ZoomKey>,
     },
     Lut {
+        #[serde(alias = "clip_id")]
         clip_id: Uuid,
         preset: Lut,
     },
     Duck {
+        #[serde(alias = "clip_id")]
         clip_id: Uuid,
         keys: Vec<GainKey>,
     },
     CaptionStyle {
+        #[serde(alias = "clip_id")]
         clip_id: Uuid,
         caption: Caption,
     },

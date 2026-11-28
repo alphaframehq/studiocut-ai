@@ -734,10 +734,7 @@ fn set_markers(
 ) -> Result<Project, String> {
     let mut current = state.0.lock().map_err(|e| e.to_string())?;
     let project = current.as_ref().ok_or("No project is open")?;
-    let mut next = project.clone();
-    next.markers = markers;
-    next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
-    next.validate()?;
+    let next = studiocut_ai::set_markers(project, markers)?;
     *current = Some(next.clone());
     Ok(next)
 }
@@ -748,21 +745,9 @@ fn rename_asset(
     asset_id: uuid::Uuid,
     name: String,
 ) -> Result<Project, String> {
-    let name = name.trim().to_string();
-    if name.is_empty() || name.encode_utf16().count() > 120 || name.contains('\0') {
-        return Err("Asset name must be 1–120 characters".into());
-    }
     let mut current = state.0.lock().map_err(|e| e.to_string())?;
     let project = current.as_ref().ok_or("No project is open")?;
-    let mut next = project.clone();
-    let asset = next
-        .assets
-        .iter_mut()
-        .find(|a| a.id == asset_id)
-        .ok_or("Media not found")?;
-    asset.name = name;
-    next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
-    next.validate()?;
+    let next = studiocut_ai::rename_asset(project, asset_id, name)?;
     *current = Some(next.clone());
     Ok(next)
 }
@@ -771,22 +756,7 @@ fn rename_asset(
 fn remove_asset(state: State<Workspace>, asset_id: uuid::Uuid) -> Result<Project, String> {
     let mut current = state.0.lock().map_err(|e| e.to_string())?;
     let project = current.as_ref().ok_or("No project is open")?;
-    if project
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .any(|c| c.asset_id == asset_id)
-    {
-        return Err("Remove the clips that use this media first".into());
-    }
-    let mut next = project.clone();
-    let before = next.assets.len();
-    next.assets.retain(|a| a.id != asset_id);
-    if next.assets.len() == before {
-        return Err("Media not found".into());
-    }
-    next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
-    next.validate()?;
+    let next = studiocut_ai::remove_asset(project, asset_id)?;
     *current = Some(next.clone());
     Ok(next)
 }
@@ -811,42 +781,19 @@ async fn relink_asset(
     .map_err(|e| e.to_string())??;
     let mut current = state.0.lock().map_err(|e| e.to_string())?;
     let project = current.as_ref().ok_or("No project is open")?;
-    let mut next = project.clone();
-    let asset = next
-        .assets
-        .iter_mut()
-        .find(|a| a.id == asset_id)
-        .ok_or("Media not found")?;
-    // Keep the original id (clips reference it) and import time; take
-    // everything else from the fresh probe.
-    let old_id = asset.id;
-    let old_created = asset.created_at;
-    *asset = probed;
-    asset.id = old_id;
-    asset.created_at = old_created;
-    next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
-    next.validate()?;
+    let next = studiocut_ai::relink_asset(project, asset_id, probed)?;
     *current = Some(next.clone());
     Ok(next)
 }
 
 #[tauri::command]
 async fn media_missing(state: State<'_, Workspace>) -> Result<Vec<uuid::Uuid>, String> {
-    let assets = state
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .as_ref()
-        .map(|p| p.assets.clone())
-        .unwrap_or_default();
+    let project = state.0.lock().map_err(|e| e.to_string())?.as_ref().cloned();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut missing = vec![];
-        for asset in assets {
-            if studiocut_ai::media::verified_source(&asset).is_err() {
-                missing.push(asset.id);
-            }
-        }
-        Ok(missing)
+        Ok(project
+            .as_ref()
+            .map(studiocut_ai::missing_assets)
+            .unwrap_or_default())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1084,15 +1031,64 @@ struct SetupStatus {
     whisper_cli: bool,
     whisper_model: bool,
     detail: String,
+    ffmpeg_path: String,
+    ffprobe_path: String,
+    ffmpeg_error: String,
+    ffprobe_error: String,
 }
 
-fn tool_runs(command: &str) -> bool {
-    std::process::Command::new(command)
-        .arg("--version")
+/// Outcome of probing one external tool: whether it runs, the exact path
+/// that was tried, and why it failed. The setup panel shows the path and
+/// the reason when a tool is missing, so a bundled sidecar that is present
+/// but not runnable is distinguishable from one that was never found.
+struct ToolProbe {
+    ok: bool,
+    path: String,
+    error: String,
+}
+
+fn tool_runs(command: &str, version_arg: &str) -> ToolProbe {
+    // A console sidecar spawned from the GUI app must not allocate a
+    // console window and must not inherit the parent's console handles:
+    // the release app runs with windows_subsystem = "windows", so it has
+    // no console. media::run spawns the same tools with CREATE_NO_WINDOW
+    // and a null stdin; this probe does the same, so the check tests the
+    // binary the way the app itself would run it.
+    //
+    // The version flag is single-dash for FFmpeg/ffprobe: they reject the
+    // double-dash form ("Unrecognized option '-version'", ffmpeg exits 8,
+    // ffprobe exits 1), while `-version` exits 0. The whisper probe keeps
+    // its existing `--version` argument.
+    let mut cmd = std::process::Command::new(command);
+    cmd.arg(version_arg)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    match cmd.status() {
+        Ok(status) if status.success() => ToolProbe {
+            ok: true,
+            path: command.to_string(),
+            error: String::new(),
+        },
+        Ok(status) => ToolProbe {
+            ok: false,
+            path: command.to_string(),
+            error: match status.code() {
+                Some(code) => format!("exited with code {code}"),
+                None => "terminated by signal".to_string(),
+            },
+        },
+        Err(e) => ToolProbe {
+            ok: false,
+            path: command.to_string(),
+            error: format!("could not start: {e}"),
+        },
+    }
 }
 
 /// First-run check: are the external tools the editor needs actually
@@ -1102,16 +1098,16 @@ fn tool_runs(command: &str) -> bool {
 #[tauri::command]
 async fn setup_status(binary: String, model: String) -> Result<SetupStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let ffmpeg = tool_runs(&studiocut_ai::media::ffmpeg_path());
-        let ffprobe = tool_runs(&studiocut_ai::media::ffprobe_path());
-        let whisper_cli = !binary.trim().is_empty() && tool_runs(binary.trim());
+        let ffmpeg = tool_runs(&studiocut_ai::media::ffmpeg_path(), "-version");
+        let ffprobe = tool_runs(&studiocut_ai::media::ffprobe_path(), "-version");
+        let whisper_cli = !binary.trim().is_empty() && tool_runs(binary.trim(), "--version").ok;
         let whisper_model =
             !model.trim().is_empty() && std::path::Path::new(model.trim()).is_file();
         let mut missing: Vec<&str> = vec![];
-        if !ffmpeg {
+        if !ffmpeg.ok {
             missing.push("FFmpeg");
         }
-        if !ffprobe {
+        if !ffprobe.ok {
             missing.push("FFprobe");
         }
         if !whisper_cli {
@@ -1120,16 +1116,33 @@ async fn setup_status(binary: String, model: String) -> Result<SetupStatus, Stri
         if !whisper_model {
             missing.push("whisper model file");
         }
+        let mut detail = if missing.is_empty() {
+            "All tools found.".to_string()
+        } else {
+            format!("Missing: {}.", missing.join(", "))
+        };
+        if !ffmpeg.ok {
+            detail.push_str(&format!(
+                " FFmpeg resolved to {} ({}).",
+                ffmpeg.path, ffmpeg.error
+            ));
+        }
+        if !ffprobe.ok {
+            detail.push_str(&format!(
+                " FFprobe resolved to {} ({}).",
+                ffprobe.path, ffprobe.error
+            ));
+        }
         Ok(SetupStatus {
-            ffmpeg,
-            ffprobe,
+            ffmpeg: ffmpeg.ok,
+            ffprobe: ffprobe.ok,
             whisper_cli,
             whisper_model,
-            detail: if missing.is_empty() {
-                "All tools found.".into()
-            } else {
-                format!("Missing: {}.", missing.join(", "))
-            },
+            detail,
+            ffmpeg_path: ffmpeg.path,
+            ffprobe_path: ffprobe.path,
+            ffmpeg_error: ffmpeg.error,
+            ffprobe_error: ffprobe.error,
         })
     })
     .await
@@ -1405,4 +1418,31 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("Failed to launch StudioCut AI");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_runs_reports_ok_for_ffmpeg() {
+        // The suite already requires a working FFmpeg (real exports run in
+        // the Windows and Linux CI jobs), so the setup probe must agree
+        // with it. Regression test: with the double-dash `--version` this
+        // probe failed (FFmpeg exits 8 on `--version`); `-version` exits 0.
+        let probe = tool_runs(&studiocut_ai::media::ffmpeg_path(), "-version");
+        assert!(
+            probe.ok,
+            "ffmpeg probe failed for {}: {}",
+            probe.path, probe.error
+        );
+    }
+
+    #[test]
+    fn tool_runs_reports_missing_binary() {
+        let probe = tool_runs("studiocut-ai-no-such-tool", "-version");
+        assert!(!probe.ok);
+        assert!(!probe.error.is_empty());
+        assert_eq!(probe.path, "studiocut-ai-no-such-tool");
+    }
 }
