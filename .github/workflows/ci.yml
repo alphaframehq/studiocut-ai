@@ -108,7 +108,7 @@ jobs:
           }
           $exe = 'src-tauri/target/release/studiocut-ai.exe'
           if (-not (Test-Path $exe)) { throw "Built executable not found: $exe" }
-          foreach ($tool in 'ffmpeg-x86_64-pc-windows-msvc.exe','ffprobe-x86_64-pc-windows-msvc.exe') {
+          foreach ($tool in 'ffmpeg.exe','ffprobe.exe') {
             if (-not (Test-Path "src-tauri/target/release/$tool")) { throw "Bundled sidecar missing next to the exe: $tool" }
           }
           $proc = Start-Process -FilePath (Resolve-Path $exe).Path -PassThru
