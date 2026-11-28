@@ -1,5 +1,13 @@
 use serde_json::{json, Value};
-use std::{fs, process::Command};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    process::Command,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
 use studiocut_ai::{
     analysis::Scene,
     create_project,
@@ -405,4 +413,323 @@ fn propose_with_vision_and_no_key_fails_before_any_frame_is_sent() {
         .err()
         .unwrap();
     assert!(error.contains("credential"), "{error}");
+}
+
+/// Minimal loopback mock HTTP server (std only — no network beyond
+/// 127.0.0.1, no extra crates). Binds an ephemeral port, serves
+/// `expected` requests by dispatching on (target, body) via `handler`,
+/// records every request, then exits. Returns the port, the recorded
+/// (target, body) pairs, and a handle whose join value is the number
+/// of requests served.
+fn start_mock(
+    expected: usize,
+    handler: impl Fn(&str, &str) -> (u16, String) + Send + 'static,
+) -> (
+    u16,
+    Arc<Mutex<Vec<(String, String)>>>,
+    thread::JoinHandle<usize>,
+) {
+    fn read_http_request(stream: &mut TcpStream) -> Option<(String, String)> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .ok()?;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    if buf.len() > 65_536 {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
+        let mut len = 0usize;
+        for line in head.lines() {
+            let lower = line.to_ascii_lowercase();
+            if let Some(value) = lower.strip_prefix("content-length:") {
+                len = value.trim().parse().unwrap_or(0);
+            }
+        }
+        while buf.len() < header_end + len {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => return None,
+            }
+        }
+        let body = String::from_utf8_lossy(&buf[header_end..(header_end + len).min(buf.len())])
+            .into_owned();
+        Some((target, body))
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_in_thread = seen.clone();
+    let handle = thread::spawn(move || {
+        let mut served = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while served < expected && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    if let Some((target, body)) = read_http_request(&mut stream) {
+                        let (status, resp_body) = handler(&target, &body);
+                        seen_in_thread.lock().unwrap().push((target, body));
+                        let reason = match status {
+                            200 => "OK",
+                            202 => "Accepted",
+                            _ => "Not Found",
+                        };
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                resp_body.len()
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = stream.flush();
+                    }
+                    served += 1;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        served
+    });
+    (port, seen, handle)
+}
+
+#[test]
+fn ollama_model_list_against_loopback_mock_is_filtered() {
+    // Canned Ollama /api/tags payload: two chat models plus one
+    // embedding model and one whisper model, which the real filter
+    // must drop.
+    let tags = json!({"models":[
+        {"name":"llama3.3:70b","model":"llama3.3:70b","modified_at":"2026-01-01T00:00:00Z","size":420000000,"digest":"abc","details":{"format":"gguf","family":"llama","parameter_size":"70B"}},
+        {"name":"qwen2.5:7b","model":"qwen2.5:7b","modified_at":"2026-01-01T00:00:00Z","size":470000000,"digest":"def","details":{"format":"gguf","family":"qwen2","parameter_size":"7B"}},
+        {"name":"text-embedding-3-small","model":"text-embedding-3-small","modified_at":"2026-01-01T00:00:00Z","size":1000000,"digest":"ghi","details":{}},
+        {"name":"whisper-large-v3","model":"whisper-large-v3","modified_at":"2026-01-01T00:00:00Z","size":300000000,"digest":"jkl","details":{}}
+    ]})
+    .to_string();
+    let (port, seen, handle) = start_mock(1, move |_target, _body| (200, tags.clone()));
+    let response = director::list_director_models(&director::DirectorModelsRequest {
+        provider: "ollama".into(),
+        api_key: String::new(),
+        endpoint: format!("http://127.0.0.1:{port}"),
+    })
+    .expect("ollama model list against the loopback mock must succeed");
+    assert_eq!(
+        handle.join().unwrap(),
+        1,
+        "mock must see exactly one request"
+    );
+    assert_eq!(seen.lock().unwrap()[0].0, "/api/tags");
+    assert!(response.note.is_none());
+    let ids: Vec<&str> = response.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["llama3.3:70b", "qwen2.5:7b"],
+        "embedding and whisper models must be filtered out"
+    );
+    // Ollama models are never flagged recommended and carry no note.
+    assert!(response
+        .models
+        .iter()
+        .all(|m| !m.recommended && m.note.is_none()));
+}
+
+#[test]
+fn ollama_propose_against_loopback_mock_returns_plan_and_edl() {
+    let (_temp, p) = fixture();
+    let clip_id = p.tracks[0].clips[0].id;
+    let proposal = json!({
+        "plan": {
+            "pace": "tight 2s shots",
+            "cuts": "remove dead air",
+            "captions": "bold hormozi",
+            "grade": "warm, more contrast",
+            "music": "duck under voice"
+        },
+        "edl": {
+            "version": 1,
+            "projectId": p.id,
+            "baseRevision": p.revision,
+            "summary": "Trim the silence",
+            "operations": [{"type": "move", "clipId": clip_id, "start": 60}]
+        }
+    });
+    let chat = json!({
+        "model": "llama3.3:70b",
+        "created_at": "2026-01-01T00:00:00Z",
+        "message": {"role": "assistant", "content": proposal.to_string()},
+        "done": true,
+        "prompt_eval_count": 10,
+        "eval_count": 5
+    })
+    .to_string();
+    let (port, seen, handle) = start_mock(1, move |_target, _body| (200, chat.clone()));
+    let config = Config {
+        provider: Provider::Ollama,
+        model: "llama3.3:70b".into(),
+        endpoint: format!("http://127.0.0.1:{port}/api/chat"),
+        max_tokens: 512,
+    };
+    let result = Director::default()
+        .propose(
+            &Credentials::default(),
+            &p,
+            config,
+            "Tighten the edit".into(),
+            false, // Ollama needs no upload consent
+            "edit",
+            None,
+            None,
+            VisionRequest {
+                enabled: false,
+                clip_id: None,
+                scenes: vec![],
+            },
+        )
+        .expect("ollama propose against the loopback mock must succeed");
+    assert_eq!(
+        handle.join().unwrap(),
+        1,
+        "mock must see exactly one request"
+    );
+    let (target, body) = seen.lock().unwrap().drain(..).next().unwrap();
+    assert_eq!(target, "/api/chat");
+    assert!(body.contains("\"model\":\"llama3.3:70b\""), "{body}");
+    assert!(body.contains("\"stream\":false"), "{body}");
+    assert_eq!(result.edl.summary, "Trim the silence");
+    assert_eq!(result.edl.operations.len(), 1);
+    assert!(result.qa_dropped.is_empty());
+    let plan = result.plan.expect("proposal must carry its plan");
+    assert_eq!(plan.pace, "tight 2s shots");
+    assert_eq!(plan.grade, "warm, more contrast");
+    assert_eq!(result.caption_preset.as_deref(), Some("hormozi"));
+    assert_eq!(
+        result
+            .grade_suggestion
+            .as_ref()
+            .and_then(|g| g.cube.as_deref()),
+        Some("warm")
+    );
+    assert_eq!(result.trace.provider, Provider::Ollama);
+    assert_eq!(result.trace.model, "llama3.3:70b");
+}
+
+#[test]
+fn live_gemini_snake_case_trim_parses_and_applies() {
+    // Regression test for the live Gemini bug (28 Nov 2026): the model
+    // returned a CORRECT trim proposal, but parsing failed with
+    // "unknown field `clip_id`, expected one of `clipId`, `start`,
+    // `sourceIn`, `duration`" because the EDL structs are camelCase +
+    // deny_unknown_fields and the model emitted snake_case op fields.
+    // This is the exact live response, with full UUIDv4 values
+    // substituted for the abbreviated ids in the captured payload;
+    // every other field is byte-identical to what the model returned.
+    let (_temp, p) = fixture();
+    let clip_id = p.tracks[0].clips[0].id;
+    let live = format!(
+        r#"{{"plan": {{"pace": "Maintain existing pace", "cuts": "Trim 30 frames from the start of the video clip", "captions": "No changes", "grade": "No changes", "music": "No changes"}}, "edl": {{"projectId": "{project_id}", "baseRevision": 0, "version": 1, "summary": "Trim the first 30 frames from the start of the video clip, updating its sourceIn and duration while keeping start time aligned.", "operations": [{{"type": "trim", "clip_id": "{clip_id}", "duration": 90, "source_in": 60, "start": 30}}]}}}}"#,
+        project_id = p.id,
+        clip_id = clip_id,
+    );
+    let (parsed, plan) =
+        director::parse_proposal_response(&live).expect("the live snake_case proposal must parse");
+    let plan = plan.expect("proposal must carry its plan");
+    assert_eq!(plan.pace, "Maintain existing pace");
+    assert_eq!(plan.cuts, "Trim 30 frames from the start of the video clip");
+    assert_eq!(plan.captions, "No changes");
+    assert_eq!(parsed.summary, "Trim the first 30 frames from the start of the video clip, updating its sourceIn and duration while keeping start time aligned.");
+    assert_eq!(parsed.operations.len(), 1);
+    match &parsed.operations[0] {
+        edl::Operation::Trim {
+            clip_id: op_clip,
+            start,
+            source_in,
+            duration,
+        } => {
+            assert_eq!(*op_clip, clip_id);
+            assert_eq!((*start, *source_in, *duration), (30, 60, 90));
+        }
+        other => panic!("expected a Trim op, got {other:?}"),
+    }
+    // The edit itself was correct: trim 30 frames off the front of the
+    // 30/30/120 clip → start stays 30, source_in 30→60, duration 120→90.
+    let compiled = edl::compile(&p, &parsed).expect("the trim must compile");
+    let clip = &compiled.tracks[0].clips[0];
+    assert_eq!((clip.start, clip.source_in, clip.duration), (30, 60, 90));
+    // The linked audio partner stays in sync.
+    let audio = &compiled.tracks[1].clips[0];
+    assert_eq!((audio.start, audio.source_in, audio.duration), (30, 60, 90));
+}
+
+#[test]
+fn snake_case_aliases_cover_insert_clip_and_top_level_fields() {
+    // A model emitting an Insert op with snake_case clip fields hits
+    // the identical failure the live Trim did; top-level snake_case
+    // (project_id / base_revision) is accepted too. Unknown fields
+    // must still be rejected — aliases do not weaken strictness.
+    let (_temp, p) = fixture();
+    let track_id = p.tracks[0].id;
+    let clip_id = Uuid::new_v4();
+    let text = format!(
+        r#"{{"version":1,"project_id":"{project_id}","base_revision":0,"summary":"Insert b-roll","operations":[{{"type":"insert","track_id":"{track_id}","clip":{{"id":"{clip_id}","asset_id":"{asset_id}","link_id":null,"start":180,"source_in":0,"duration":30}}}}]}}"#,
+        project_id = p.id,
+        track_id = track_id,
+        clip_id = clip_id,
+        asset_id = p.assets[0].id,
+    );
+    let parsed = edl::parse(&text).expect("snake_case Insert must parse");
+    assert_eq!(parsed.operations.len(), 1);
+    let compiled = edl::compile(&p, &parsed).expect("the insert must compile");
+    let clip = compiled.tracks[0]
+        .clips
+        .iter()
+        .find(|c| c.id == clip_id)
+        .expect("inserted clip must be present");
+    assert_eq!((clip.start, clip.source_in, clip.duration), (180, 0, 30));
+    // deny_unknown_fields still holds: a genuinely unknown field fails.
+    let bad = text.replace("\"duration\":30", "\"duration\":30,\"secret\":1");
+    assert!(edl::parse(&bad).is_err());
+}
+
+#[test]
+fn gemini_3_5_flash_lite_is_the_recommended_gemini_default() {
+    // F2: gemini-2.5-flash is retired for new keys; the recommended
+    // Gemini model is now gemini-3.5-flash-lite (live-verified).
+    let value = json!({"models":[
+        {"name":"models/gemini-3.5-flash-lite","supportedGenerationMethods":["generateContent"]},
+        {"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]},
+    ]});
+    let models = director::filter_gemini_models(&value);
+    let lite = models
+        .iter()
+        .find(|m| m.id == "gemini-3.5-flash-lite")
+        .expect("gemini-3.5-flash-lite must be listed");
+    assert!(
+        lite.recommended,
+        "the new default must be flagged recommended"
+    );
+    assert!(
+        !models
+            .iter()
+            .find(|m| m.id == "gemini-2.5-pro")
+            .unwrap()
+            .recommended
+    );
 }
