@@ -666,10 +666,7 @@ fn set_markers(
 ) -> Result<Project, String> {
     let mut current = state.0.lock().map_err(|e| e.to_string())?;
     let project = current.as_ref().ok_or("No project is open")?;
-    let mut next = project.clone();
-    next.markers = markers;
-    next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
-    next.validate()?;
+    let next = studiocut_ai::set_markers(project, markers)?;
     *current = Some(next.clone());
     Ok(next)
 }
@@ -680,21 +677,9 @@ fn rename_asset(
     asset_id: uuid::Uuid,
     name: String,
 ) -> Result<Project, String> {
-    let name = name.trim().to_string();
-    if name.is_empty() || name.encode_utf16().count() > 120 || name.contains('\0') {
-        return Err("Asset name must be 1–120 characters".into());
-    }
     let mut current = state.0.lock().map_err(|e| e.to_string())?;
     let project = current.as_ref().ok_or("No project is open")?;
-    let mut next = project.clone();
-    let asset = next
-        .assets
-        .iter_mut()
-        .find(|a| a.id == asset_id)
-        .ok_or("Media not found")?;
-    asset.name = name;
-    next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
-    next.validate()?;
+    let next = studiocut_ai::rename_asset(project, asset_id, name)?;
     *current = Some(next.clone());
     Ok(next)
 }
@@ -703,22 +688,7 @@ fn rename_asset(
 fn remove_asset(state: State<Workspace>, asset_id: uuid::Uuid) -> Result<Project, String> {
     let mut current = state.0.lock().map_err(|e| e.to_string())?;
     let project = current.as_ref().ok_or("No project is open")?;
-    if project
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .any(|c| c.asset_id == asset_id)
-    {
-        return Err("Remove the clips that use this media first".into());
-    }
-    let mut next = project.clone();
-    let before = next.assets.len();
-    next.assets.retain(|a| a.id != asset_id);
-    if next.assets.len() == before {
-        return Err("Media not found".into());
-    }
-    next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
-    next.validate()?;
+    let next = studiocut_ai::remove_asset(project, asset_id)?;
     *current = Some(next.clone());
     Ok(next)
 }
@@ -743,42 +713,19 @@ async fn relink_asset(
     .map_err(|e| e.to_string())??;
     let mut current = state.0.lock().map_err(|e| e.to_string())?;
     let project = current.as_ref().ok_or("No project is open")?;
-    let mut next = project.clone();
-    let asset = next
-        .assets
-        .iter_mut()
-        .find(|a| a.id == asset_id)
-        .ok_or("Media not found")?;
-    // Keep the original id (clips reference it) and import time; take
-    // everything else from the fresh probe.
-    let old_id = asset.id;
-    let old_created = asset.created_at;
-    *asset = probed;
-    asset.id = old_id;
-    asset.created_at = old_created;
-    next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
-    next.validate()?;
+    let next = studiocut_ai::relink_asset(project, asset_id, probed)?;
     *current = Some(next.clone());
     Ok(next)
 }
 
 #[tauri::command]
 async fn media_missing(state: State<'_, Workspace>) -> Result<Vec<uuid::Uuid>, String> {
-    let assets = state
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .as_ref()
-        .map(|p| p.assets.clone())
-        .unwrap_or_default();
+    let project = state.0.lock().map_err(|e| e.to_string())?.as_ref().cloned();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut missing = vec![];
-        for asset in assets {
-            if studiocut_ai::media::verified_source(&asset).is_err() {
-                missing.push(asset.id);
-            }
-        }
-        Ok(missing)
+        Ok(project
+            .as_ref()
+            .map(studiocut_ai::missing_assets)
+            .unwrap_or_default())
     })
     .await
     .map_err(|e| e.to_string())?
