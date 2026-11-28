@@ -468,7 +468,16 @@ pub fn bounded_command(
     timeout: Duration,
     limit: usize,
 ) -> Result<Vec<u8>, String> {
+    // Console sidecars spawned from the GUI app run without a console
+    // window and with a null stdin, matching media::run (see main.rs
+    // tool_runs): the release app has no console to inherit.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
     let mut child = command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
