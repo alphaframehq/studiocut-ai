@@ -212,49 +212,70 @@ jobs:
         with:
           path: release-artifacts
 
-      # Each build leg writes its own latest.json containing only its own
-      # platform key, but the updater endpoint serves a single static
-      # manifest (see tauri-plugin-updater: the client picks its entry
-      # from the `platforms` object). Merge the per-leg manifests into
-      # one latest.json and drop the per-leg copies, so the release holds
-      # exactly one latest.json covering every platform built. With the
-      # macOS leg temporarily disabled this is two platforms; restore the
-      # three-platform assertion when macOS returns to the matrix.
-      - name: Merge per-platform updater manifests
+      # The Tauri build signs each installer (a .sig file next to it)
+      # but does not write latest.json, so the updater manifest is
+      # generated here from the .sig files and the release download
+      # URLs, and uploaded with the release. Windows uses the NSIS
+      # installer and Linux the .deb; a macOS .dmg is added automatically
+      # when present. Each platform is listed under its bare key and its
+      # installer-suffixed key, matching the updater's lookup order
+      # (suffixed first, then bare).
+      - name: Generate updater manifest (latest.json)
         run: |
           python3 - <<'EOF'
           import glob
           import json
           import os
+          from datetime import datetime, timezone
+          from urllib.parse import quote
 
-          merged = None
-          for path in sorted(glob.glob("release-artifacts/**/latest.json", recursive=True)):
-              with open(path) as fh:
-                  manifest = json.load(fh)
-              if merged is None:
-                  merged = manifest
-              else:
-                  assert merged.get("version") == manifest.get("version"), (
-                      f"version mismatch between updater manifests: {path}"
-                  )
-                  for key in manifest.get("platforms", {}):
-                      assert key not in merged["platforms"], (
-                          f"duplicate platform {key} in updater manifests"
-                      )
-                  merged["platforms"].update(manifest.get("platforms", {}))
-              os.remove(path)
-          assert merged is not None, "no latest.json found in build artifacts"
-          assert len(merged.get("platforms", {})) == 2, (
-              f"expected 2 platforms in merged manifest, got {sorted(merged.get('platforms', {}))}"
-          )
+          # The Tauri build signs each installer (a .sig file next to it)
+          # but does not write latest.json: the updater manifest is
+          # generated here, from the .sig files and the release download
+          # URLs, and uploaded with the release.
+          tag = os.environ["RELEASE_TAG"]
+          version = tag[1:] if tag.startswith("v") else tag
+
+          def entry(pattern, what):
+              matches = sorted(glob.glob(pattern, recursive=True))
+              assert len(matches) == 1, f"expected exactly one {what}, found {matches}"
+              installer = matches[0]
+              sig_path = installer + ".sig"
+              assert os.path.isfile(sig_path), f"missing signature file for {installer}"
+              with open(sig_path) as fh:
+                  signature = fh.read().strip()
+              url = (
+                  "https://github.com/alphaframehq/studiocut-ai"
+                  f"/releases/download/{tag}/{quote(os.path.basename(installer))}"
+              )
+              return {"signature": signature, "url": url}
+
+          platforms = {}
+          nsis = entry("release-artifacts/**/*.exe", "Windows NSIS installer")
+          platforms["windows-x86_64"] = nsis
+          platforms["windows-x86_64-nsis"] = nsis
+          deb = entry("release-artifacts/**/*.deb", "Linux .deb installer")
+          platforms["linux-x86_64"] = deb
+          platforms["linux-x86_64-deb"] = deb
+          msi = sorted(glob.glob("release-artifacts/**/*.msi", recursive=True))
+          assert len(msi) == 1, f"expected exactly one Windows MSI installer, found {msi}"
+          dmg = sorted(glob.glob("release-artifacts/**/*.dmg", recursive=True))
+          if dmg:
+              assert len(dmg) == 1, f"expected at most one macOS .dmg, found {dmg}"
+              mac = entry("release-artifacts/**/*.dmg", "macOS .dmg installer")
+              platforms["darwin-aarch64"] = mac
+              platforms["darwin-aarch64-dmg"] = mac
+
+          manifest = {
+              "version": version,
+              "notes": "Initial release.",
+              "pub_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
           with open("release-artifacts/latest.json", "w") as fh:
-              json.dump(merged, fh, indent=2)
-          print("merged platforms:", sorted(merged["platforms"]))
+              json.dump(manifest, fh, indent=2)
+          print("updater manifest platforms:", sorted(platforms))
           EOF
-
-      # Plain npx build above plus softprops/action-gh-release was chosen
-      # over tauri-action: the release contents are explicit here (every
-      # installer plus the updater .sig files and latest.json), the same
       # step works for both tag pushes and manual dispatch, and no extra
       # third-party action controls the release lifecycle.
       - name: Create GitHub Release
