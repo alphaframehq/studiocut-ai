@@ -1,9 +1,13 @@
 # StudioCut AI — Release
-# Builds Tauri installers for Windows, macOS and Linux from a version
-# tag, bundles the prebuilt static FFmpeg sidecars, and publishes a GitHub
+# Builds Tauri installers for Windows and Linux from a version tag,
+# bundles the prebuilt static FFmpeg sidecars, and publishes a GitHub
 # Release with the installers and the updater artifacts (latest.json and the
 # .sig files). The app itself is not code-signed: no signing identity is
 # configured anywhere in this workflow, so the installers ship unsigned.
+# macOS is temporarily excluded from the build matrix: GitHub's macOS arm64
+# runners were unavailable (capacity constraints) for every release attempt
+# on 30 Nov 2026, so v0.1.0 ships Windows and Linux only. Restore the macOS
+# matrix entry and the three-platform assertion below when capacity returns.
 # Only the Tauri updater payload is signed, with the private key stored as
 # the TAURI_SIGNING_PRIVATE_KEY repository secret (the key has no password,
 # so no TAURI_SIGNING_PRIVATE_KEY_PASSWORD is set).
@@ -33,8 +37,12 @@ jobs:
         include:
           - os: windows-latest
             sidecar_os: windows
-          - os: macos-latest
-            sidecar_os: macos
+          # macOS temporarily disabled (see the header note): GitHub's
+          # macOS arm64 runners were unavailable for every release
+          # attempt on 30 Nov 2026. Restore this entry when capacity
+          # returns, and restore the three-platform assertion below.
+          # - os: macos-latest
+          #   sidecar_os: macos
           - os: ubuntu-22.04
             sidecar_os: linux
     steps:
@@ -207,9 +215,11 @@ jobs:
       # Each build leg writes its own latest.json containing only its own
       # platform key, but the updater endpoint serves a single static
       # manifest (see tauri-plugin-updater: the client picks its entry
-      # from the `platforms` object). Merge the three per-leg manifests
-      # into one latest.json and drop the per-leg copies, so the release
-      # holds exactly one latest.json covering every platform.
+      # from the `platforms` object). Merge the per-leg manifests into
+      # one latest.json and drop the per-leg copies, so the release holds
+      # exactly one latest.json covering every platform built. With the
+      # macOS leg temporarily disabled this is two platforms; restore the
+      # three-platform assertion when macOS returns to the matrix.
       - name: Merge per-platform updater manifests
         run: |
           python3 - <<'EOF'
@@ -234,8 +244,8 @@ jobs:
                   merged["platforms"].update(manifest.get("platforms", {}))
               os.remove(path)
           assert merged is not None, "no latest.json found in build artifacts"
-          assert len(merged.get("platforms", {})) == 3, (
-              f"expected 3 platforms in merged manifest, got {sorted(merged.get('platforms', {}))}"
+          assert len(merged.get("platforms", {})) == 2, (
+              f"expected 2 platforms in merged manifest, got {sorted(merged.get('platforms', {}))}"
           )
           with open("release-artifacts/latest.json", "w") as fh:
               json.dump(merged, fh, indent=2)
