@@ -276,6 +276,10 @@ jobs:
               json.dump(manifest, fh, indent=2)
           print("updater manifest platforms:", sorted(platforms))
           EOF
+
+      # Plain npx build above plus softprops/action-gh-release was chosen
+      # over tauri-action: the release contents are explicit here (every
+      # installer plus the updater .sig files and latest.json), the same
       # step works for both tag pushes and manual dispatch, and no extra
       # third-party action controls the release lifecycle.
       - name: Create GitHub Release
