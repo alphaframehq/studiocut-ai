@@ -244,9 +244,12 @@ jobs:
               assert os.path.isfile(sig_path), f"missing signature file for {installer}"
               with open(sig_path) as fh:
                   signature = fh.read().strip()
+              # GitHub renames release assets by replacing spaces with
+              # dots, so the manifest URL must use the renamed filename.
+              filename = os.path.basename(installer).replace(" ", ".")
               url = (
                   "https://github.com/alphaframehq/studiocut-ai"
-                  f"/releases/download/{tag}/{quote(os.path.basename(installer))}"
+                  f"/releases/download/{tag}/{quote(filename)}"
               )
               return {"signature": signature, "url": url}
 
