@@ -63,10 +63,47 @@ jobs:
 
       - run: npm ci
 
+      # Downloaded BEFORE the Rust tests: the tests must run against the
+      # bundled FFmpeg, not the system one (see the Rust tests step).
+      - name: Download FFmpeg sidecars (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/binaries
+          cd "$(mktemp -d)"
+          curl -fsSL -o ffmpeg-linux64-gpl.tar.xz https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
+          tar -xf ffmpeg-linux64-gpl.tar.xz
+          cp ffmpeg-*/bin/ffmpeg "$GITHUB_WORKSPACE/src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu"
+          cp ffmpeg-*/bin/ffprobe "$GITHUB_WORKSPACE/src-tauri/binaries/ffprobe-x86_64-unknown-linux-gnu"
+          chmod +x "$GITHUB_WORKSPACE"/src-tauri/binaries/ffmpeg-* "$GITHUB_WORKSPACE"/src-tauri/binaries/ffprobe-*
+          ls -l "$GITHUB_WORKSPACE/src-tauri/binaries"
+
+      # Same whisper fixtures as CI (see .github/workflows/ci.yml): the
+      # real-transcription test fails loudly when these are unset.
+      - name: Download whisper fixtures
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/whisper"
+          curl -sL -o "$RUNNER_TEMP/whisper/ggml-tiny.en.bin" 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin'
+          curl -sL -o "$RUNNER_TEMP/whisper/whisper-bin-ubuntu-x64.tar.gz" 'https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-ubuntu-x64.tar.gz'
+          curl -sL -o "$RUNNER_TEMP/whisper/jfk.wav" 'https://github.com/ggml-org/whisper.cpp/raw/master/samples/jfk.wav'
+          tar xzf "$RUNNER_TEMP/whisper/whisper-bin-ubuntu-x64.tar.gz" -C "$RUNNER_TEMP/whisper"
+          ls -la "$RUNNER_TEMP/whisper" "$RUNNER_TEMP/whisper/whisper-bin-ubuntu-x64" | head -30
+
       # The Rust tests only run on the Linux leg, matching CI. Windows and
       # macOS skip them so no extra FFmpeg package install is needed there.
+      # They run against the bundled FFmpeg sidecars (downloaded above),
+      # not the Ubuntu 22.04 system FFmpeg 4.4.2: that version lacks the
+      # alimiter filter's latency option, so every real export test fails
+      # on it. CI uses ubuntu-latest (FFmpeg 6.1.1) and does not hit this.
       - name: Rust tests
         if: runner.os == 'Linux'
+        env:
+          FFMPEG_PATH: ${{ github.workspace }}/src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu
+          FFPROBE_PATH: ${{ github.workspace }}/src-tauri/binaries/ffprobe-x86_64-unknown-linux-gnu
+          STUDIOCUT_TEST_WHISPER_CLI: ${{ runner.temp }}/whisper/whisper-bin-ubuntu-x64/whisper-cli
+          STUDIOCUT_TEST_WHISPER_MODEL: ${{ runner.temp }}/whisper/ggml-tiny.en.bin
+          STUDIOCUT_TEST_SPEECH_WAV: ${{ runner.temp }}/whisper/jfk.wav
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --no-fail-fast
         timeout-minutes: 30
 
@@ -121,19 +158,6 @@ jobs:
           cp "$(find arm-ffprobe -name 'ffprobe*' -type f | head -n 1)" "$GITHUB_WORKSPACE/src-tauri/binaries/ffprobe-aarch64-apple-darwin"
           cp "$(find intel-ffmpeg -name 'ffmpeg*' -type f | head -n 1)" "$GITHUB_WORKSPACE/src-tauri/binaries/ffmpeg-x86_64-apple-darwin"
           cp "$(find intel-ffprobe -name 'ffprobe*' -type f | head -n 1)" "$GITHUB_WORKSPACE/src-tauri/binaries/ffprobe-x86_64-apple-darwin"
-          chmod +x "$GITHUB_WORKSPACE"/src-tauri/binaries/ffmpeg-* "$GITHUB_WORKSPACE"/src-tauri/binaries/ffprobe-*
-          ls -l "$GITHUB_WORKSPACE/src-tauri/binaries"
-
-      - name: Download FFmpeg sidecars (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          mkdir -p src-tauri/binaries
-          cd "$(mktemp -d)"
-          curl -fsSL -o ffmpeg-linux64-gpl.tar.xz https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
-          tar -xf ffmpeg-linux64-gpl.tar.xz
-          cp ffmpeg-*/bin/ffmpeg "$GITHUB_WORKSPACE/src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu"
-          cp ffmpeg-*/bin/ffprobe "$GITHUB_WORKSPACE/src-tauri/binaries/ffprobe-x86_64-unknown-linux-gnu"
           chmod +x "$GITHUB_WORKSPACE"/src-tauri/binaries/ffmpeg-* "$GITHUB_WORKSPACE"/src-tauri/binaries/ffprobe-*
           ls -l "$GITHUB_WORKSPACE/src-tauri/binaries"
 
