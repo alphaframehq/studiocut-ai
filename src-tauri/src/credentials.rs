@@ -49,6 +49,15 @@ pub enum Storage {
     Os,
     Session,
 }
+/// Only the credential source, never the key or its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CredentialSource {
+    Session,
+    Os,
+    Environment,
+    NotRequired,
+}
 #[derive(Default)]
 pub struct Credentials(Mutex<HashMap<String, Zeroizing<String>>>);
 impl Credentials {
@@ -61,6 +70,10 @@ impl Credentials {
             "OS credential storage unavailable; explicitly choose session-only storage".into()
         })
     }
+    fn valid_key(key: &str) -> bool {
+        !key.trim().is_empty() && key.len() <= 8192 && !key.chars().any(char::is_control)
+    }
+
     pub fn set(
         &self,
         provider: Provider,
@@ -69,7 +82,7 @@ impl Credentials {
         storage: Storage,
     ) -> Result<(), String> {
         let key = Zeroizing::new(key);
-        if key.trim().is_empty() || key.len() > 8192 || key.chars().any(char::is_control) {
+        if !Self::valid_key(&key) {
             return Err("Invalid credential".into());
         }
         let id = format!("{}:{scope}", provider.name());
@@ -95,8 +108,22 @@ impl Credentials {
         Ok(())
     }
     pub fn get(&self, provider: Provider, scope: &str) -> Result<Zeroizing<String>, String> {
+        self.resolve(provider, scope).map(|(key, _)| key)
+    }
+
+    /// Use the exact same precedence and validation as real requests. Drop the
+    /// zeroizing value immediately: callers receive a source enum only.
+    pub fn presence(&self, provider: Provider, scope: &str) -> Result<CredentialSource, String> {
+        self.resolve(provider, scope).map(|(_, source)| source)
+    }
+
+    fn resolve(
+        &self,
+        provider: Provider,
+        scope: &str,
+    ) -> Result<(Zeroizing<String>, CredentialSource), String> {
         if provider == Provider::Ollama {
-            return Ok(Zeroizing::new(String::new()));
+            return Ok((Zeroizing::new(String::new()), CredentialSource::NotRequired));
         }
         if let Some(key) = self
             .0
@@ -104,17 +131,21 @@ impl Credentials {
             .map_err(|_| "Credential lock unavailable")?
             .get(&format!("{}:{scope}", provider.name()))
         {
-            return Ok(key.clone());
+            return Ok((key.clone(), CredentialSource::Session));
         }
         if let Ok(entry) = Self::entry(provider, scope) {
             if let Ok(key) = entry.get_password() {
-                return Ok(Zeroizing::new(key));
+                let key = Zeroizing::new(key);
+                if Self::valid_key(&key) {
+                    return Ok((key, CredentialSource::Os));
+                }
             }
         }
         if provider != Provider::Compatible {
             if let Ok(key) = std::env::var(provider.env()) {
-                if !key.is_empty() {
-                    return Ok(Zeroizing::new(key));
+                let key = Zeroizing::new(key);
+                if Self::valid_key(&key) {
+                    return Ok((key, CredentialSource::Environment));
                 }
             }
         }

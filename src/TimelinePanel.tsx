@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, Scissors, Undo2, Redo2, Trash2 } from 'lucide-react';
 import { useProject } from './store';
 import { studioHref } from './routes';
-import { newId, timelineEnd, type Clip, type Track } from './timeline';
+import { TimelineVisual } from './TimelineVisual';
+import { audible, newId, timelineEnd, type Clip, type Track } from './timeline';
 
 export function Timeline() {
   const {
@@ -49,6 +50,14 @@ export function Timeline() {
   }
   const [zoom, setZoom] = useState(36);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [windowBounds,setWindowBounds]=useState({left:0,right:0});
+  useEffect(()=>{
+    const element=scrollRef.current;if(!element)return;
+    let raf=0;
+    const update=()=>{cancelAnimationFrame(raf);raf=requestAnimationFrame(()=>{const left=element.scrollLeft,right=left+Math.max(0,element.clientWidth-150);setWindowBounds(prev=>prev.left===left&&prev.right===right?prev:{left,right});});};
+    element.addEventListener('scroll',update,{passive:true});const observer=new ResizeObserver(update);observer.observe(element);update();
+    return()=>{element.removeEventListener('scroll',update);observer.disconnect();cancelAnimationFrame(raf);};
+  },[project?.id]);
   const [drag, setDrag] = useState<{
     id: string;
     x: number;
@@ -210,12 +219,19 @@ export function Timeline() {
     if (!project) return null;
     const siblings = project.tracks.filter(t => t.kind === track.kind);
     const position = siblings.findIndex(t => t.id === track.id);
+    const excluded = !audible(track,project.tracks);
     return (
-      <div className={`track-row ${track.locked ? 'track-locked' : ''}`} key={track.id}>
-        <div className="track-head">
+      <div className={`track-row ${track.locked ? 'track-locked' : ''} ${excluded?'track-excluded':''}`} key={track.id}>
+        <div className="track-head" onKeyDown={event=>{
+          if(!event.altKey||track.kind!=='video'||!['ArrowUp','ArrowDown'].includes(event.key))return;
+          event.preventDefault();event.stopPropagation();
+          const direction=event.key==='ArrowUp'?-1:1;
+          if(!busy&&!track.locked&&siblings[position+direction]&&!siblings[position+direction].locked)void edit({type:'reorderTrack',trackId:track.id,direction});
+        }}>
           <input key={track.name} className="track-name" aria-label={`Rename track ${track.name}`} defaultValue={track.name} maxLength={80} disabled={busy || track.locked} onBlur={e => { const name = e.currentTarget.value.trim(); if (!name) e.currentTarget.value = track.name; else if (name !== track.name) void edit({type:'renameTrack',trackId:track.id,name}); }} onKeyDown={e => { if(e.key==='Enter') e.currentTarget.blur(); }}/>
           <span>{track.kind === 'video' ? `Picture layer ${position + 1} · ${position === 0 ? 'top' : 'below'}` : track.kind}</span>
-          {track.kind === 'video' && <div className="layer-controls"><button aria-label={`Raise ${track.name}`} title="Raise picture layer" disabled={busy || track.locked || position === 0 || siblings[position-1]?.locked} onClick={() => void edit({type:'reorderTrack',trackId:track.id,direction:-1})}>↑</button><button aria-label={`Lower ${track.name}`} title="Lower picture layer" disabled={busy || track.locked || position === siblings.length-1 || siblings[position+1]?.locked} onClick={() => void edit({type:'reorderTrack',trackId:track.id,direction:1})}>↓</button></div>}
+          {(excluded||track.locked||track.solo)&&<span className="track-state">{[track.muted?'Muted':excluded?'Excluded by solo':'',track.solo?'Solo':'',track.locked?'Locked':''].filter(Boolean).join(' · ')}</span>}
+          {track.kind === 'video' && <div className="layer-controls"><button aria-label={`Raise ${track.name}`} title="Raise picture layer (Alt+Up within track header)" aria-keyshortcuts="Alt+ArrowUp" disabled={busy || track.locked || position === 0 || siblings[position-1]?.locked} onClick={() => void edit({type:'reorderTrack',trackId:track.id,direction:-1})}>↑</button><button aria-label={`Lower ${track.name}`} title="Lower picture layer (Alt+Down within track header)" aria-keyshortcuts="Alt+ArrowDown" disabled={busy || track.locked || position === siblings.length-1 || siblings[position+1]?.locked} onClick={() => void edit({type:'reorderTrack',trackId:track.id,direction:1})}>↓</button></div>}
           <div>
             {(['muted', 'solo', 'locked'] as const).map((flag) => (
               <button
@@ -263,16 +279,20 @@ export function Timeline() {
                 : d?.edge === 'out'
                   ? d.current - c.start
                   : c.duration;
+            const clipPx=Math.max(4,duration/fps*zoom), timelineX=start/fps*zoom;
+            const visibleLeft=Math.max(0,windowBounds.left-timelineX),visibleRight=Math.min(clipPx,windowBounds.right-timelineX);
+            const visualClip=d?.edge==='in'?{...c,sourceIn:Math.max(0,c.sourceIn+(d.current-c.start)*(c.effects?.finishing?.speed??1)),duration}: {...c,duration};
             return (
               <div
                 key={c.id}
                 className={`timeline-clip ${track.kind} ${(batch ? batchIds.has(c.id) : selected === c.id) ? 'selected' : ''}`}
-                style={{ left: (start / fps) * zoom, width: Math.max(4, (duration / fps) * zoom) }}
+                style={{ left: timelineX, width: clipPx }}
                 onPointerDown={(event) => begin(event, c)}
                 onPointerMove={move}
                 onPointerUp={finish}
                 onPointerCancel={() => setDrag(null)}
               >
+                {track.kind!=='caption'&&visibleRight-visibleLeft>=12&&duration>0&&<TimelineVisual asset={asset} clip={visualClip} kind={track.kind} fps={fps} zoom={zoom} clipWidth={clipPx} left={visibleLeft} right={visibleRight}/>}
                 <button
                   className="trim-handle in"
                   aria-label={`Trim start ${asset.name} ${track.name}`}

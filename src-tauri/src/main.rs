@@ -190,6 +190,21 @@ async fn director_credential(
     .map_err(|_| "Credential task failed".to_string())?
 }
 
+/// Local-only inspection: no network, provider generation, media or keys are sent.
+#[tauri::command]
+async fn director_readiness(
+    app: tauri::AppHandle,
+    config: studiocut_ai::director::Config,
+) -> Result<studiocut_ai::director::DirectorReadiness, String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let ai = app.state::<AiState>();
+        studiocut_ai::director::director_readiness(&ai.credentials, &config)
+    })
+    .await
+    .map_err(|_| "Credential readiness task failed".to_string())
+}
+
 fn license_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     use tauri::Manager;
     Ok(app
@@ -1513,6 +1528,7 @@ fn main() {
             director_context,
             gemini_live_token,
             director_credential,
+            director_readiness,
             director_propose,
             measure_loudness,
             list_director_models,

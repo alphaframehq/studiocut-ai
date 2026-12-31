@@ -74,6 +74,22 @@ async function native(page: Page) {
         if (cmd === 'media_preview') return { thumbnail: null, peaks: [] };
         if (cmd === 'choose_export_path') return '/out.mov';
         if (cmd === 'gemini_live_token') return 'mock-session';
+        if (cmd === 'director_readiness') {
+          const model = args.config.model;
+          const blocked = w.missingModels?.includes(model);
+          return {
+            configuration:{state:'ready',message:'Mock adapter validated'},
+            credential:{state:blocked?'blocked':'ready',message:blocked?'No credential. Save one in Setup.':'Mock session credential present'},
+            availability:{state:'unknown',message:'No live account/model check performed'},
+            credentialSource:blocked?null:(args.config.provider==='ollama'?'notRequired':'session'),
+            acceptsFrames:args.config.provider==='gemini'||args.config.provider==='openai',
+          };
+        }
+        if (cmd === 'director_credential') {
+          if (args.key) w.missingModels = (w.missingModels??[]).filter((m:string)=>m!==args.config.model);
+          else w.missingModels = [...(w.missingModels??[]),args.config.model];
+          return null;
+        }
         if (cmd === 'director_propose') {
           const n = w.calls.filter((v: any) => v.cmd === cmd).length;
           if (w.holdAt === n) await new Promise<void>(resolve => { w.releasePass = resolve; });
@@ -306,4 +322,64 @@ test('job tray cancellation reports real active crew request and terminal stop',
   expect(final.status).toBe('cancelled');
   expect(final.hasCancel).toBe(false);
   expect(final.detail).toContain('Stopped after validating');
+});
+
+test('local model readiness checks block unavailable credentials without any generation', async ({page})=>{
+  await native(page);
+  // Optional role has a different explicit model with missing credentials.
+  await page.getByRole('link',{name:'AI Director'}).click();
+  await page.getByLabel(/Three passes/).check();
+  const setup=page.locator('.director-setup');
+  await setup.getByRole('combobox',{name:'Provider',exact:true}).selectOption('openai');
+  await page.evaluate(()=>{(window as any).missingModels=['gpt-6.3-astra'];});
+  await button(page,'Assign current model to Sound & color').click();
+  await setup.getByRole('combobox',{name:'Provider',exact:true}).selectOption('ollama');
+  await setup.getByRole('combobox',{name:'Model',exact:true}).selectOption('__custom');
+  await page.getByLabel('Custom model id').fill('local-editor');
+  await page.getByLabel('Editing goal').fill('Verify my crew');
+  const role=page.getByTestId('readiness-Sound & color');
+  await expect(role).toContainText('blocked · No credential');
+  await expect(role).toContainText('unknown · No live account/model check performed');
+  await expect(page.getByTestId('readiness-Picture editor')).toContainText('ready · Mock session credential present');
+  await expect(page.getByTestId('readiness-Picture editor')).toContainText('Metadata only');
+  expect(await page.evaluate(()=> (window as any).calls.filter((c:any)=>c.cmd==='director_propose').length)).toBe(0);
+  await page.getByLabel(/I approve sending/).check();
+  await expect(button(page,'Run three passes')).toBeDisabled();
+  await button(page,'Load Sound & color into Setup').click();
+  await page.getByLabel('API key / access token').fill('fixture-not-real-key');
+  await button(page,'Save credential').click();
+  await expect(role).toContainText('ready · Mock session credential present');
+  await expect(role).toContainText('unknown · No live account/model check performed');
+  expect(await page.evaluate(()=> (window as any).calls.filter((c:any)=>c.cmd==='director_propose').length)).toBe(0);
+  await button(page,'Forget credential').click();
+  await expect(role).toContainText('blocked · No credential');
+  expect(await page.evaluate(()=> (window as any).calls.filter((c:any)=>c.cmd==='director_propose').length)).toBe(0);
+});
+
+test('preflight treats invalid config and unavailable native response conservatively', async ()=>{
+  const { offlineReadiness,readinessBlocked,isReadiness }=await import('../src/directorRuntime');
+  const config={provider:'ollama',model:'local-model',endpoint:'http://127.0.0.1:11434/api/chat',maxTokens:1024} as const;
+  expect(offlineReadiness(config).credential.state).toBe('unknown');
+  expect(offlineReadiness(config).availability.state).toBe('unknown');
+  expect(offlineReadiness(config).acceptsFrames).toBe(false);
+  expect(readinessBlocked(offlineReadiness({...config,endpoint:'https://example.invalid/api/chat'}))).toBe(true);
+  expect(readinessBlocked(offlineReadiness({...config,model:''}))).toBe(true);
+  expect(isReadiness(null)).toBe(false);
+  expect(isReadiness({configuration:{state:'ready',message:'fake'}})).toBe(false);
+});
+
+test('generation preflight rechecks all role credentials and stops before any paid request',async({page})=>{
+  await native(page);
+  await page.getByRole('link',{name:'AI Director'}).click();
+  await page.getByLabel(/Three passes/).check();
+  await page.getByLabel('Editing goal').fill('Keep exact revisions');
+  await expect(page.getByTestId('readiness-Sound & color')).toContainText('ready · Mock session credential present');
+  await page.getByLabel(/I approve sending/).check();
+  // External credential state can change without a form edit. The cached check is
+  // still ready, but pressing Run performs a fresh no-generation native check.
+  await page.evaluate(()=>{(window as any).missingModels=['gemini-3.5-flash-lite'];});
+  await button(page,'Run three passes').click();
+  await expect(page.getByTestId('crew-Picture editor')).toContainText('Blocked');
+  await expect(page.getByTestId('readiness-Sound & color')).toContainText('blocked · No credential');
+  expect(await page.evaluate(()=> (window as any).calls.filter((c:any)=>c.cmd==='director_propose').length)).toBe(0);
 });

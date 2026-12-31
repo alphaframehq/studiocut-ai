@@ -614,6 +614,14 @@ fn start_mock(
         while served < expected && Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // A nonblocking listener must not imply a nonblocking
+                    // accepted connection. On Windows the first read can race
+                    // the HTTP headers; explicitly use blocking reads with the
+                    // timeout set by read_http_request.
+                    stream.set_nonblocking(false).expect("blocking mock stream");
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(10)))
+                        .expect("mock write timeout");
                     if let Some((target, body)) = read_http_request(&mut stream) {
                         let (status, resp_body) = handler(&target, &body);
                         seen_in_thread.lock().unwrap().push((target, body));
@@ -622,16 +630,16 @@ fn start_mock(
                             202 => "Accepted",
                             _ => "Not Found",
                         };
-                        let _ = stream.write_all(
+                        stream.write_all(
                             format!(
                                 "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                                 resp_body.len()
                             )
                             .as_bytes(),
-                        );
-                        let _ = stream.flush();
+                        ).expect("write mock HTTP response");
+                        stream.flush().expect("flush mock HTTP response");
+                        served += 1;
                     }
-                    served += 1;
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
@@ -1008,4 +1016,70 @@ fn late_scene_scope_never_sends_unrelated_asset_transcript_or_vision() {
     assert!(director::validate_scoped_edl(&p, &scoped, &ripple).is_err());
     let allowed = edl(&p, json!([{"type":"delete","clipId":late}]));
     director::validate_scoped_edl(&p, &scoped, &allowed).unwrap();
+}
+
+#[test]
+fn readiness_reports_local_credential_facts_without_provider_request() {
+    use director::ReadinessState;
+    use studiocut_ai::credentials::{CredentialSource, Storage};
+    let credentials = Credentials::default();
+    let config = Config {
+        provider: Provider::Compatible,
+        model: "explicit-custom-model".into(),
+        endpoint: format!(
+            "https://example.invalid/{}/chat/completions",
+            Uuid::new_v4()
+        ),
+        max_tokens: 1024,
+    };
+    let missing = director::director_readiness(&credentials, &config);
+    assert_eq!(missing.configuration.state, ReadinessState::Ready);
+    assert_eq!(missing.credential.state, ReadinessState::Blocked);
+    assert_eq!(missing.availability.state, ReadinessState::Unknown);
+    assert!(!missing.accepts_frames);
+    credentials
+        .set(
+            config.provider,
+            &config.scope().unwrap(),
+            "unit-test-secret-never-return".into(),
+            Storage::Session,
+        )
+        .unwrap();
+    let ready = director::director_readiness(&credentials, &config);
+    assert_eq!(ready.credential.state, ReadinessState::Ready);
+    assert_eq!(ready.credential_source, Some(CredentialSource::Session));
+    assert_eq!(ready.availability.state, ReadinessState::Unknown);
+    let serialized = serde_json::to_string(&ready).unwrap();
+    assert!(!serialized.contains("unit-test-secret-never-return"));
+    assert!(!serialized.contains("example.invalid"));
+    let invalid = Config {
+        endpoint: "https://user:secret@example.invalid/chat".into(),
+        ..config.clone()
+    };
+    let blocked = director::director_readiness(&credentials, &invalid);
+    assert_eq!(blocked.configuration.state, ReadinessState::Blocked);
+    assert_eq!(blocked.credential.state, ReadinessState::Unknown);
+    assert!(!serde_json::to_string(&blocked).unwrap().contains("secret"));
+    let local = Config {
+        provider: Provider::Ollama,
+        model: "local-custom".into(),
+        endpoint: "http://127.0.0.1:11434/api/chat".into(),
+        max_tokens: 1024,
+    };
+    let result = director::director_readiness(&credentials, &local);
+    assert_eq!(
+        result.credential_source,
+        Some(CredentialSource::NotRequired)
+    );
+    assert_eq!(result.availability.state, ReadinessState::Unknown);
+    let empty = Config {
+        model: "  ".into(),
+        ..local
+    };
+    assert_eq!(
+        director::director_readiness(&credentials, &empty)
+            .configuration
+            .state,
+        ReadinessState::Blocked
+    );
 }

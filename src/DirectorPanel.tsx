@@ -43,7 +43,8 @@ import { outboundCatalog, scopedProject, wholeProject, scopeLabel, type ContextS
 import {
   capabilities, modelSupportsVision, readRoutes, writeRoutes, resolveCrew, roleNames,
   validateRoute, readCheckpoint, writeCheckpoint, monitorRows, transitionMonitor, blockWaiting, failureState,
-  type CrewRole, type RoleRoutes, type CrewCheckpoint, type MonitorRow, type Provider, type DirectorConfig as Config,
+  readinessKey, offlineReadiness, isReadiness, readinessBlocked, readinessDetail,
+  type CrewRole, type RoleRoutes, type CrewCheckpoint, type MonitorRow, type Provider, type ReadinessByConfig, type DirectorConfig as Config,
 } from './directorRuntime';
 
 type Trace = {
@@ -162,6 +163,10 @@ export function DirectorPanel() {
     endpoint: '',
     maxTokens: 4096,
   });
+  const [readiness, setReadiness] = useState<ReadinessByConfig>({});
+  const [readinessEpoch, setReadinessEpoch] = useState(0);
+  const [checkingReadiness, setCheckingReadiness] = useState(false);
+  const readinessSequence = useRef(0);
   const [storage, setStorage] = useState<'os' | 'session'>('os');
   const key = useRef<HTMLInputElement>(null);
   const instructionRef = useRef<HTMLTextAreaElement>(null);
@@ -459,6 +464,39 @@ export function DirectorPanel() {
     setVisionScenes(null);
     setContext(null);
   }, [project?.revision]);
+  const preflightTargets = [config, ...resolveCrew(config, routes, true).map(r=>r.config)];
+  const preflightKey = JSON.stringify(preflightTargets);
+  async function checkReadiness(targets: Config[]): Promise<ReadinessByConfig> {
+    const unique = [...new Map(targets.map(c=>[readinessKey(c),c])).entries()];
+    const findings = await Promise.all(unique.map(async ([key,target]) => {
+      const fallback = offlineReadiness(target);
+      if (fallback.configuration.state === 'blocked' || !native) return [key,fallback] as const;
+      try {
+        const observed = await invoke<unknown>('director_readiness',{config:target});
+        if (isReadiness(observed)) return [key,observed] as const;
+      } catch { /* Old native runtime or local store IPC unavailable; never assume ready. */ }
+      return [key, {...fallback, configuration:{state:'unknown' as const,
+        message:'Native readiness check unavailable; request will still validate setup and credential.'}}] as const;
+    }));
+    return Object.fromEntries(findings);
+  }
+  useEffect(() => {
+    if (!native || !project) return;
+    const version = ++readinessSequence.current;
+    setCheckingReadiness(true);
+    const timer = window.setTimeout(() => {
+      void checkReadiness(preflightTargets).then(findings=>{
+        if (version !== readinessSequence.current) return;
+        setReadiness(findings);
+        setCheckingReadiness(false);
+      });
+    },350);
+    return () => {
+      window.clearTimeout(timer);
+      if (version === readinessSequence.current) readinessSequence.current++;
+    };
+  },[preflightKey,readinessEpoch,project?.id,native]);
+
   if (!project) return null;
   let scoped: typeof project | null = null;
   let catalog: ReturnType<typeof outboundCatalog> | null = null;
@@ -536,7 +574,16 @@ export function DirectorPanel() {
     proposal && (proposal.edl.projectId !== project.id || proposal.edl.baseRevision !== project.revision);
   const cloud = config.provider !== 'ollama';
   const runRoutes = resolveCrew(config, routes, crew);
-  const visibleMonitor = monitor ?? monitorRows(runRoutes);
+  const currentReadiness = (target:Config) => readiness[readinessKey(target)] ?? offlineReadiness(target);
+  const visibleMonitor = monitor ?? monitorRows(runRoutes).map(row => {
+    const checks = currentReadiness(row.config);
+    if (readinessBlocked(checks)) return {...row,state:'Blocked' as const,task:'Check setup',detail:readinessDetail(checks)};
+    if (checkingReadiness) return {...row,state:'Waiting' as const,task:'Checking local readiness',detail:'No provider request made.'};
+    if (checks.configuration.state !== 'ready' || checks.credential.state !== 'ready')
+      return {...row,state:'Waiting' as const,task:'Readiness unverified',detail:readinessDetail(checks)};
+    return {...row,detail:readinessDetail(checks)};
+  });
+  const knownBlocked = runRoutes.some(r=>readinessBlocked(currentReadiness(r.config)));
   const runCloud = runRoutes.some((r) => r.config.provider !== 'ollama');
   const requestCloud = cloud || runCloud;
   const tokenAllowance = runRoutes.reduce((sum, r) => sum + r.config.maxTokens, 0);
@@ -684,11 +731,23 @@ export function DirectorPanel() {
         refreshFeedback();
       }
       if (runCloud && !consent) throw new Error('Confirm provider access before sending.');
-      const initialRows = monitorRows(runRoutes, true);
+      setMonitor(monitorRows(runRoutes,true).map(r=>({...r,task:'Checking local credentials before any model call'})));
+      const checkedReadiness = await checkReadiness(runRoutes.map(r=>r.config));
+      setReadiness(prev=>({...prev,...checkedReadiness}));
+      const initialRows = monitorRows(runRoutes, true).map(row=>{
+        const facts=checkedReadiness[readinessKey(row.config)];
+        return readinessBlocked(facts)
+          ? {...row,state:'Blocked' as const,task:'Check setup',detail:readinessDetail(facts)}
+          : {...row,detail:readinessDetail(facts)};
+      });
       setMonitor(initialRows);
       if (initialRows.some(r => r.state === 'Blocked')) {
         setMonitor(blockWaiting(initialRows, 'Not started: another role has invalid setup.'));
         throw new Error('Check blocked role setup before running.');
+      }
+      if (useProject.getState().project !== project) {
+        setMonitor(blockWaiting(initialRows,'Timeline changed during local readiness check.'));
+        throw new Error('Timeline changed during readiness check. No model request made.');
       }
       const learned = sharePreferences ? buildLearnedPreferences() : '';
       setMessages((m) => [...m.slice(-15), { role: 'You', text }]);
@@ -813,6 +872,10 @@ export function DirectorPanel() {
       setTitles(null);
       setConsent(false);
       const learned = sharePreferences ? buildLearnedPreferences() : '';
+      const checks = await checkReadiness([config]);
+      setReadiness(prev=>({...prev,...checks}));
+      if (readinessBlocked(checks[readinessKey(config)])) throw new Error(readinessDetail(checks[readinessKey(config)]));
+      if (useProject.getState().project !== project) throw new Error('Timeline changed during readiness check. No model request made.');
       const titleJob = {id:'director:' + crypto.randomUUID(), projectId:project.id, label:'Director titles & hooks'};
       publishJob({...titleJob,status:'running',detail:config.provider + ' / ' + config.model + ' · requesting text'});
       let result: Proposal;
@@ -1114,8 +1177,15 @@ export function DirectorPanel() {
                   const manifest = capabilities(target);
                   return <div key={role} className="director-notice">
                     <strong>{role}</strong><p>{target.provider} · {target.model || 'No model selected'} · {manifest.location}
-                      {' · '}{manifest.acceptsFrames ? 'Frame-capable adapter' : 'Metadata-only adapter'}
-                      {' · '}{target.maxTokens} output tokens · {manifest.readiness}</p>
+                      {' · '}{manifest.acceptsFrames ? 'Frame-capable adapter' : 'Metadata-only adapter (vision not supported by this integration)'}
+                      {' · '}{target.maxTokens} output tokens</p>
+                    {assigned && <button type="button" className="button secondary" disabled={working}
+                      onClick={()=>{
+                        setConfig({...target});setModelMode('custom');setCustomModel(target.model);
+                        setVisionEnabled(false);setHasKey(false);
+                        if(key.current) key.current.value='';
+                        setStatus('Loaded role model into Setup. Unassigned roles use the current Setup model; assigned routes are unchanged.');
+                      }}>Load {role} into Setup</button>}
                     <button className="button secondary" disabled={working || !config.model}
                       onClick={() => assignRole(role, true)}>Assign current model to {role}</button>
                     {assigned && <button className="button secondary" disabled={working}
@@ -1128,17 +1198,27 @@ export function DirectorPanel() {
             )}
             <section aria-label="Crew Monitor" className="director-notice">
               <h4>Crew Monitor</h4>
-              {visibleMonitor.map(row => (
-                <div key={row.role} data-testid={'crew-' + row.role} aria-live="polite">
+              <p>Local preflight only: no model calls, no media, and no credentials exposed. Ready means setup and credential are present, not verified account or model access.</p>
+              <button className="button secondary" disabled={working || checkingReadiness || !native}
+                onClick={()=>{setMonitor(null);setReadinessEpoch(n=>n+1);}}>{checkingReadiness ? 'Checking local readiness…' : 'Re-check model readiness'}</button>
+              {visibleMonitor.map(row => {
+                const facts=currentReadiness(row.config);
+                return <div key={row.role} data-testid={'crew-' + row.role} aria-live="polite">
                   <strong>{row.role}</strong> · <span>{row.state}</span>
                   <p>{row.config.provider} / {row.config.model || 'No model selected'} · {row.task}</p>
                   <p>{row.detail}</p>
+                  <dl data-testid={'readiness-' + row.role}>
+                    <dt>Configuration</dt><dd>{facts.configuration.state} · {facts.configuration.message}</dd>
+                    <dt>Credential</dt><dd>{facts.credential.state} · {facts.credential.message}</dd>
+                    <dt>Provider / model availability</dt><dd>{facts.availability.state} · {facts.availability.message}</dd>
+                    <dt>Footage vision</dt><dd>{facts.acceptsFrames ? 'Adapter permits sampled frames (model not live-verified)' : 'Metadata only: this adapter/model does not support frames'}</dd>
+                  </dl>
                   {(row.startedAt || row.endedAt) && <small>
                     {row.startedAt && 'Started ' + new Date(row.startedAt).toLocaleTimeString()}
                     {row.endedAt && ' · Ended ' + new Date(row.endedAt).toLocaleTimeString()}
                   </small>}
-                </div>
-              ))}
+                </div>;
+              })}
               {monitor && !working && monitor.some(r => r.state === 'Blocked' || r.state === 'Failed') &&
                 <p>Review the completed draft if available. Change a blocked role in Setup or adjust its route, then
                   approve the next run again. Nothing retries automatically.</p>}
@@ -1430,7 +1510,8 @@ export function DirectorPanel() {
                           const secret = key.current?.value;
                           if (key.current) key.current.value = '';
                           if (!secret) throw new Error('Enter a credential.');
-                          await invoke('director_credential', { config, key: secret, storage });
+                          try { await invoke('director_credential', { config, key: secret, storage }); }
+                          finally { setConsent(false); setReadinessEpoch(n=>n+1); }
                           setStatus(
                             storage === 'os'
                               ? 'Saved in the OS credential store.'
@@ -1446,7 +1527,8 @@ export function DirectorPanel() {
                       disabled={!native || !config.model}
                       onClick={() =>
                         void task(async () => {
-                          await invoke('director_credential', { config, key: null, storage: null });
+                          try { await invoke('director_credential', { config, key: null, storage: null }); }
+                          finally { setConsent(false); setReadinessEpoch(n=>n+1); }
                           setStatus(
                             'Saved OS/session credential removed. Environment credentials, if configured, are unchanged.',
                           );
@@ -1621,6 +1703,8 @@ export function DirectorPanel() {
                 working ||
                 busy ||
                 !!scopeError ||
+                checkingReadiness ||
+                knownBlocked ||
                 !config.model ||
                 (runCloud && !consent) ||
                 !(instruction.trim() || goal.trim())
@@ -1635,7 +1719,7 @@ export function DirectorPanel() {
             </button>
             <button
               className="button secondary"
-              disabled={!native || working || busy || !!scopeError || !config.model || (cloud && !consent)}
+              disabled={!native || working || busy || !!scopeError || checkingReadiness || readinessBlocked(currentReadiness(config)) || !config.model || (cloud && !consent)}
               onClick={() => void requestTitles()}
             >
               {working ? 'Working…' : 'Suggest titles & hooks'}

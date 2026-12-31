@@ -1,7 +1,7 @@
 use crate::{
     agents::{EdlDiff, GradeSuggestion, QaDrop},
     analysis::Scene,
-    credentials::{Credentials, Provider},
+    credentials::{CredentialSource, Credentials, Provider},
     edl::{self, Edl},
     thumbnail, Project,
 };
@@ -29,8 +29,9 @@ impl Config {
     }
 
     pub fn url(&self) -> Result<reqwest::Url, String> {
-        if self.model.is_empty()
+        if self.model.trim().is_empty()
             || self.model.len() > 200
+            || self.model.chars().any(char::is_control)
             || !(256..=8192).contains(&self.max_tokens)
         {
             return Err("Model and 256–8192 output tokens required".into());
@@ -95,6 +96,95 @@ impl Config {
         Ok(self.url()?.to_string())
     }
 }
+/// Offline preflight reports what the app can establish without contacting
+/// any provider. "Ready" is a local configuration/credential fact, never an
+/// assertion that a remote model is live, entitled, affordable or reachable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReadinessState {
+    Ready,
+    Blocked,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadinessFact {
+    pub state: ReadinessState,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorReadiness {
+    pub configuration: ReadinessFact,
+    pub credential: ReadinessFact,
+    pub availability: ReadinessFact,
+    pub credential_source: Option<CredentialSource>,
+    pub accepts_frames: bool,
+}
+
+fn readiness_fact(state: ReadinessState, message: impl Into<String>) -> ReadinessFact {
+    ReadinessFact {
+        state,
+        message: message.into(),
+    }
+}
+
+pub fn director_readiness(credentials: &Credentials, config: &Config) -> DirectorReadiness {
+    let accepts_frames = model_supports_vision(config.provider, &config.model);
+    let availability = readiness_fact(
+        ReadinessState::Unknown,
+        if config.provider == Provider::Ollama {
+            "Local server and model reachability were not tested. Refresh the Ollama model list to check discovery."
+        } else {
+            "Account, model access, quota, billing and connectivity are not tested by this offline check."
+        },
+    );
+    let scope = match config.scope() {
+        Ok(scope) => scope,
+        Err(reason) => {
+            return DirectorReadiness {
+                configuration: readiness_fact(ReadinessState::Blocked, reason),
+                credential: readiness_fact(
+                    ReadinessState::Unknown,
+                    "Fix model, endpoint and token settings before checking credentials.",
+                ),
+                availability,
+                credential_source: None,
+                accepts_frames,
+            }
+        }
+    };
+    let configuration = readiness_fact(
+        ReadinessState::Ready,
+        "Supported adapter, model identifier, endpoint and output token limit validated.",
+    );
+    let (credential, credential_source) = match credentials.presence(config.provider, &scope) {
+        Ok(source) => {
+            let message = match source {
+                CredentialSource::Session => {
+                    "Session credential present for this endpoint; it clears when the app exits."
+                }
+                CredentialSource::Os => "OS credential present for this endpoint.",
+                CredentialSource::Environment => "Provider environment credential present.",
+                CredentialSource::NotRequired => {
+                    "No credential required for the validated loopback Ollama endpoint."
+                }
+            };
+            (readiness_fact(ReadinessState::Ready, message), Some(source))
+        }
+        Err(reason) => (readiness_fact(ReadinessState::Blocked, reason), None),
+    };
+    DirectorReadiness {
+        configuration,
+        credential,
+        availability,
+        credential_source,
+        accepts_frames,
+    }
+}
+
 /// System prompt for `titles` mode: titles and hooks, not an EDL. Plain
 /// text out, so no JSON schema is attached to the request.
 pub const TITLES_SYSTEM: &str = "You are a short-form video title and hook writer. Return plain text only, no JSON, no markdown fences: use exactly these section headers, in this order: ## Titles — 5 numbered video titles (each under 60 characters); ## Hooks — 3 numbered opening hooks (each one spoken sentence, under 15 words); ## Description — one description (2 sentences, under 280 characters); ## Platform variants — one title each for YouTube long, Shorts, Reels and TikTok (each under 60 characters), one per line formatted `YouTube: ...`, `Shorts: ...`, `Reels: ...`, `TikTok: ...`. Base titles and hooks only on the supplied project context — asset names and transcript. Do not invent people, claims or footage that is not in the context. No preamble, no explanation.";
@@ -529,10 +619,18 @@ pub fn list_director_models(
         return Err("Enter an API key first".into());
     }
     let (url, auth) = director_models_endpoint(&request.provider, &request.endpoint)?;
-    let client = reqwest::blocking::Client::builder()
+    let builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    // Ollama is strictly loopback. Never forward a local-model request to
+    // system/environment HTTP proxies (including a developer's proxy).
+    let builder = if request.provider == "ollama" {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    let client = builder
         .build()
         .map_err(|_| "Cannot initialize secure Director client")?;
     let mut request_builder = client.get(url);
@@ -1379,12 +1477,16 @@ impl Director {
         } else {
             request_body_with_frames(&config, &prompt, &frames)
         };
-        let client = reqwest::blocking::Client::builder()
+        let builder = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(90))
             .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| "HTTP client unavailable")?;
+            .redirect(reqwest::redirect::Policy::none());
+        let builder = if config.provider == Provider::Ollama {
+            builder.no_proxy()
+        } else {
+            builder
+        };
+        let client = builder.build().map_err(|_| "HTTP client unavailable")?;
         let mut response = None;
         for attempt in 0..2 {
             let mut request = client.post(url.clone()).json(&body);

@@ -7,11 +7,11 @@ import { validateProject } from './project';
 import { timelineEnd } from './timeline';
 import { attachMedia } from './playback';
 import { SourceMonitor } from './SourceMonitor';
+import { useCachedMediaPreview } from './mediaPreviewCache';
 
-type Preview = { thumbnail: number[] | null; peaks: number[] | null };
 function MediaCard({ asset, missing, bins }: { asset: Asset; missing: boolean; bins: string[] }) {
   const { busy, renameAsset, removeAsset, relinkAsset } = useProject();
-  const [preview, setPreview] = useState<{ image?: string; peaks?: number[] }>({});
+  const preview=useCachedMediaPreview(asset,!missing);
   const [error, setError] = useState('');
   const [sourceOpen, setSourceOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -34,17 +34,6 @@ function MediaCard({ asset, missing, bins }: { asset: Asset; missing: boolean; b
     } catch (e) { setError(String(e)); }
     finally {useProject.setState({busy:false});}
   }
-  useEffect(() => {
-    if (!native) return;
-    let active = true;
-    let url: string | undefined;
-    void invoke<Preview>('media_preview', { id: asset.id }).then(data => {
-      if (!active) return;
-      if (data.thumbnail) url = URL.createObjectURL(new Blob([new Uint8Array(data.thumbnail)], { type: 'image/jpeg' }));
-      setPreview({ image: url, peaks: data.peaks ?? undefined });
-    }).catch(e => { if (active) setError(String(e)); });
-    return () => { active = false; if (url) URL.revokeObjectURL(url); };
-  }, [asset.id]);
   const peaks = preview.peaks;
   const bars = peaks ? Array.from({ length: Math.min(peaks.length, 80) }, (_, i) => {
     const count = Math.min(peaks.length, 80);
@@ -59,7 +48,7 @@ function MediaCard({ asset, missing, bins }: { asset: Asset; missing: boolean; b
     <p>{[asset.videoCodec, asset.audioCodec, asset.fps ? `${asset.fps.toFixed(2)} fps` : null, asset.sampleRate ? `${asset.sampleRate / 1000} kHz` : null].filter(Boolean).join(' · ')}</p>
     {bars.length > 0 && <svg className="waveform" viewBox={`0 0 ${bars.length * 3} 40`} role="img" aria-label={`Waveform of ${asset.name}`}>{bars.map((peak, i) => <rect key={i} x={i * 3} y={20 - Math.max(1, peak * 19)} width="2" height={Math.max(2, peak * 38)} />)}</svg>}
     <details><summary>Organize in bins</summary><div className="media-bin"><label>Bin<select aria-label={`Bin for ${asset.name}`} value={binDraft} onChange={e => setBinDraft(e.target.value)}><option value="">Unsorted</option>{bins.map(b => <option key={b} value={b}>{b}</option>)}</select></label><label>New bin<input aria-label={`New bin for ${asset.name}`} value={newBin} onChange={e => setNewBin(e.target.value)} placeholder="New bin name…" maxLength={80} /></label><button className="button secondary" onClick={() => void applyBin()} disabled={!newBin.trim() && binDraft === (asset.bin ?? '')}>Set bin</button></div></details>
-    {error && <p className="error">{error}</p>}
+    {(error||preview.error) && <p className="error">{error||preview.error}</p>}
     {missing && <p className="error" role="alert">Source file missing — moved or deleted. Relink it to use this media again.</p>}
     <div className="media-card-actions"><button className="button secondary" disabled={missing||busy} onClick={()=>setSourceOpen(true)}>Open source monitor</button><button className="button primary" disabled={missing||busy} onClick={() => {
       const {project,edit}=useProject.getState();

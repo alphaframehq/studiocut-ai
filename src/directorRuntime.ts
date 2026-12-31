@@ -148,3 +148,42 @@ export function failureState(message: string): 'Blocked' | 'Failed' {
   return /credential|HTTP (401|403|429)\b|license required|invalid provider endpoint|model and 256|model access/i.test(message)
     ? 'Blocked' : 'Failed';
 }
+
+export type ReadinessState = 'ready' | 'blocked' | 'unknown';
+export type ReadinessFact = { state: ReadinessState; message: string };
+export type DirectorReadiness = {
+  configuration: ReadinessFact; credential: ReadinessFact; availability: ReadinessFact;
+  credentialSource: 'session' | 'os' | 'environment' | 'notRequired' | null;
+  acceptsFrames: boolean;
+};
+export type ReadinessByConfig = Record<string, DirectorReadiness>;
+export const readinessKey = (config: DirectorConfig) => JSON.stringify(config);
+
+const unknown = (message: string): ReadinessFact => ({state:'unknown', message});
+export function offlineReadiness(config: DirectorConfig): DirectorReadiness {
+  let configuration: ReadinessFact = unknown('Native adapter validation not checked yet.');
+  try { validateRoute(config); }
+  catch (e) { configuration = {state:'blocked', message:String(e)}; }
+  return {
+    configuration, credential: unknown('Presence requires the native credential store.'),
+    availability: unknown('Account, provider/model availability and connectivity are not tested.'),
+    credentialSource: null,
+    acceptsFrames: modelSupportsVision(config.provider, config.model),
+  };
+}
+export function isReadiness(value: unknown): value is DirectorReadiness {
+  if (!value || typeof value !== 'object') return false;
+  const r = value as DirectorReadiness;
+  return [r.configuration,r.credential,r.availability].every(f =>
+    !!f && ['ready','blocked','unknown'].includes(f.state) && typeof f.message === 'string') &&
+    [null,'session','os','environment','notRequired'].includes(r.credentialSource) &&
+    typeof r.acceptsFrames === 'boolean';
+}
+export const readinessBlocked = (r: DirectorReadiness) =>
+  r.configuration.state === 'blocked' || r.credential.state === 'blocked';
+export function readinessDetail(r: DirectorReadiness) {
+  if (r.configuration.state === 'blocked') return r.configuration.message;
+  if (r.credential.state === 'blocked') return r.credential.message;
+  if (r.configuration.state === 'ready' && r.credential.state === 'ready') return 'Local setup ready to request. ' + r.availability.message;
+  return 'Readiness unknown. ' + r.configuration.message + ' ' + r.credential.message;
+}
