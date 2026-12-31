@@ -21,7 +21,7 @@ function status(job:NativeExportJob):JobStatus {
 }
 function report(job:NativeExportJob) {
   const requested=useNativeExportJob.getState().cancellationRequested===job.id;
-  publishJob({id:registryId(job.id),projectId:owners.get(job.id)??null,label:'Video export',status:status(job),progress:job.progress,
+  publishJob({id:registryId(job.id),projectId:owners.get(job.id)??null,label:'Video export',mutatesProject:false,status:status(job),progress:job.progress,
     detail:[job.state,job.output,job.error||job.disclosure,requested&&active(job)?'Cancellation requested; waiting for renderer.':''].filter(Boolean).join(' · '),
     updatedAt:job.timestamp,cancel:active(job)&&!requested?()=>cancelNativeExport(job.id):undefined});
 }
@@ -33,7 +33,7 @@ function observe(job: NativeExportJob, replacementAllowed: boolean) {
     if(!replacementAllowed) return;
     // The native manager retains only its newest job. If a prior active state was missed,
     // do not invent a completion or keep a cancelled control for a non-retained job.
-    if(active(state.job)) publishJob({id:registryId(state.job.id),projectId:state.projectId,label:'Video export',status:'unknown',detail:'A newer export replaced the retained status; final outcome unavailable.'});
+    if(active(state.job)) publishJob({id:registryId(state.job.id),projectId:state.projectId,label:'Video export',mutatesProject:false,status:'unknown',detail:'A newer export replaced the retained status; final outcome unavailable.'});
   }
   useNativeExportJob.setState({job,projectId:owners.get(job.id)??null,cancellationRequested:active(job)&&state.cancellationRequested===job.id?job.id:null,connectionError:''});
   report(job);

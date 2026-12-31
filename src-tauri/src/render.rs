@@ -284,7 +284,8 @@ impl ExportManager {
         }) {
             crate::media::verified_source(asset)?;
         }
-        let ranges = segments::plan(project, settings.fps)?;
+        let plan = segments::plan(project, settings.fps)?;
+        let ranges = &plan.ranges;
         let duration =
             ranges.last().ok_or("Empty render plan")?.end as f64 / project.settings.fps as f64;
         let segmented = ranges.len() > 1;
@@ -294,7 +295,7 @@ impl ExportManager {
                 s.disclosure = format!("Rendering {} bounded ranges to lossless temporary picture/PCM. Final video and audio encode runs once.", ranges.len());
             });
             self.render_sections(
-                id, project, settings, media_root, root, &ranges, duration, cancel,
+                id, project, settings, media_root, root, &plan, duration, cancel,
             )?
         } else {
             let compiled = filtergraph::compile_with_media_root(project, settings, media_root)?;
@@ -374,6 +375,9 @@ impl ExportManager {
             };
             if segmented {
                 s.disclosure.push_str(&format!(" Assembling {} bounded lossless ranges with continuous master limiter and one final encode.", ranges.len()));
+                if !plan.beds.is_empty() {
+                    s.disclosure.push_str(&format!(" {} continuous audio bed clips rendered once.", plan.beds.len()));
+                }
             }
         });
         let temporary = root.join(format!("output.{}", settings.container));
@@ -477,7 +481,7 @@ impl ExportManager {
         settings: &ExportSettings,
         media_root: Option<&Path>,
         root: &Path,
-        ranges: &[std::ops::Range<u32>],
+        plan: &segments::Plan,
         duration: f64,
         cancel: &AtomicBool,
     ) -> Result<(Vec<String>, usize, usize), String> {
@@ -485,12 +489,65 @@ impl ExportManager {
         let mut proxy_count = 0;
         let mut total_count = 0;
         let fps = project.settings.fps as f64;
+        let ranges = &plan.ranges;
         let filter_complex = filter_complex_file_args();
+        let bed_progress = if plan.beds.is_empty() { 0.0 } else { 0.1 };
+        let range_progress = 0.65 - bed_progress;
+        if !plan.beds.is_empty() {
+            let beds = segments::bed_project(project, &plan.beds);
+            let end = ranges.last().ok_or("Empty range plan")?.end;
+            let compiled = filtergraph::compile_beds(&beds, settings, media_root, end)?;
+            proxy_count += compiled.proxy_clips;
+            total_count += compiled.total_clips;
+            fs::write(root.join("graph.txt"), &compiled.graph).map_err(|e| e.to_string())?;
+            self.update(id, |s| {
+                s.disclosure = format!(
+                    "Rendering {} continuous audio bed clips once to lossless PCM.",
+                    plan.beds.len()
+                )
+            });
+            let mut command = Command::new(ffmpeg_path());
+            command
+                .current_dir(root)
+                .args([
+                    "-hide_banner",
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-n",
+                    "-filter_complex_threads",
+                    "1",
+                ])
+                .args(&compiled.inputs)
+                .args(filter_complex)
+                .args([
+                    "-map",
+                    "[aout]",
+                    "-c:a",
+                    "pcm_f32le",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-t",
+                    &format!("{duration:.8}"),
+                    "-progress",
+                    "pipe:1",
+                    "-stats_period",
+                    "0.1",
+                    "-nostats",
+                    "beds.nut",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            self.run_render_process(id, command, duration, 0.0, bed_progress, cancel)?;
+            validate_lossless_packets(&root.join("beds.nut"), end, settings.fps, true, cancel)?;
+        }
         for (number, range) in ranges.iter().enumerate() {
             if cancel.load(Ordering::SeqCst) {
                 return Err("Export cancelled".into());
             }
-            let section = segments::section(project, range);
+            let section = segments::section(project, range, &plan.beds);
             let frames = range.end - range.start;
             let compiled = filtergraph::compile_section(&section, settings, media_root, frames)?;
             proxy_count += compiled.proxy_clips;
@@ -553,35 +610,51 @@ impl ExportManager {
                 id,
                 command,
                 compiled.duration,
-                0.65 * range.start as f64 / fps / duration,
-                0.65 * compiled.duration / duration,
+                bed_progress + range_progress * range.start as f64 / fps / duration,
+                range_progress * compiled.duration / duration,
                 cancel,
             )?;
-            validate_lossless_range(&root.join(&name), frames, settings.fps, cancel)?;
+            validate_lossless_packets(&root.join(&name), frames, settings.fps, false, cancel)?;
             // NUT stores exact PCM sample and CFR picture timestamps. Supply
             // the planned duration rather than trusting rounded probe totals.
             manifest.push_str(&format!("file {name}\nduration {:.8}\n", compiled.duration));
+        }
+        let expected_count: usize = project
+            .tracks
+            .iter()
+            .filter(|t| t.kind != "caption" && filtergraph::enabled(t, &project.tracks))
+            .map(|t| t.clips.len())
+            .sum();
+        if total_count != expected_count {
+            return Err(
+                "Long-form render did not compile each enabled media clip exactly once".into(),
+            );
         }
         fs::write(root.join("ranges.ffconcat"), manifest).map_err(|e| e.to_string())?;
         // Concatenation demuxes ranges one at a time. Rebuild exact clocks from
         // decoded frame/sample counts and run the shared master limiter once.
         // Do not concatenate independently encoded AAC, which adds priming at
         // every seam.
+        let audio_input = if plan.beds.is_empty() {
+            "[0:a:0]asetpts=N/SR/TB,".to_owned()
+        } else {
+            "[0:a:0]asetpts=N/SR/TB[rangeaudio];[1:a:0]asetpts=N/SR/TB[beda];[rangeaudio][beda]amix=inputs=2:normalize=0:duration=longest:dropout_transition=0,".to_owned()
+        };
         fs::write(root.join("graph.txt"), format!(
-            "[0:v:0]setpts=N/({fps}*TB)[vout];[0:a:0]asetpts=N/SR/TB,alimiter=limit=0.95:level=0:latency=1,apad,atrim=duration={duration:.8}[aout]"
+            "[0:v:0]setpts=N/({fps}*TB)[vout];{audio_input}alimiter=limit=0.95:level=0:latency=1,apad,atrim=duration={duration:.8}[aout]"
         )).map_err(|e| e.to_string())?;
-        Ok((
-            vec![
-                "-f".into(),
-                "concat".into(),
-                "-safe".into(),
-                "1".into(),
-                "-i".into(),
-                "ranges.ffconcat".into(),
-            ],
-            proxy_count,
-            total_count,
-        ))
+        let mut inputs = vec![
+            "-f".into(),
+            "concat".into(),
+            "-safe".into(),
+            "1".into(),
+            "-i".into(),
+            "ranges.ffconcat".into(),
+        ];
+        if !plan.beds.is_empty() {
+            inputs.extend(["-i".into(), "beds.nut".into()]);
+        }
+        Ok((inputs, proxy_count, total_count))
     }
     #[allow(clippy::too_many_arguments)]
     fn run_render_process(
@@ -650,10 +723,11 @@ impl ExportManager {
 /// Verify the intermediate before assembly. FFV1 contributes one picture per
 /// packet and 32-bit stereo PCM contributes precisely eight bytes per sample.
 /// Reject a short or long range rather than synthesising missing frames/sound.
-fn validate_lossless_range(
+fn validate_lossless_packets(
     path: &Path,
     frames: u32,
     fps: u32,
+    audio_only: bool,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let mut cmd = Command::new(ffprobe_path());
@@ -677,16 +751,17 @@ fn validate_lossless_range(
         let (index, size) = line.split_once(',').ok_or("Malformed range probe packet")?;
         let size: u64 = size.parse().map_err(|_| "Invalid range packet size")?;
         match index {
-            "0" if size > 0 => picture += 1,
-            "1" if size > 0 && size % 8 == 0 => {
+            "0" if size > 0 && !audio_only => picture += 1,
+            index if index == (if audio_only { "0" } else { "1" }) && size > 0 && size % 8 == 0 => {
                 pcm_bytes = pcm_bytes.checked_add(size).ok_or("PCM size overflow")?
             }
             _ => return Err("Unexpected range packet".into()),
         }
     }
     let expected_samples = u64::from(frames) * 48_000 / u64::from(fps);
-    if picture != u64::from(frames) || pcm_bytes / 8 != expected_samples {
-        return Err(format!("Range verification failed: {picture}/{frames} picture frames, {}/{expected_samples} PCM samples",pcm_bytes/8));
+    let expected_picture = if audio_only { 0 } else { u64::from(frames) };
+    if picture != expected_picture || pcm_bytes / 8 != expected_samples {
+        return Err(format!("Range verification failed: {picture}/{expected_picture} picture frames, {}/{expected_samples} PCM samples",pcm_bytes/8));
     }
     Ok(())
 }

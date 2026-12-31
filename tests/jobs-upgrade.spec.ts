@@ -71,3 +71,58 @@ test('existing native status is not attributed to an arbitrary project or a fabr
   await expect(tray.getByText('Measured progress · 20%')).toBeVisible();
   expect(await page.evaluate(()=>(window as any).starts)).toBe(0);
 });
+
+test('project close and switch block mutable work and confirm immutable continuation without cancelling jobs',async({page})=>{
+  await page.goto('/');
+  await page.getByRole('button',{name:'New project',exact:true}).click();
+  await page.getByLabel('Project name').fill('Guarded project');
+  await page.getByRole('button',{name:'Create project'}).click();
+  await expect(page).toHaveURL(/#\/studio\/[^/]+\/media$/);
+  const projectId=new URL(page.url()).hash.split('/')[2];
+  async function publish(job:{id:string;label:string;status:string;mutatesProject?:boolean}){
+    await page.evaluate(async ({job,projectId})=>{
+      // Real registry producer contract used by crew/analysis; no private UI state edits.
+      const registry=await import('/src/jobRegistry.ts');
+      const w=window as any;
+      w.guardCancels=w.guardCancels??0;
+      registry.publishJob({...job,projectId,cancel:()=>{w.guardCancels++;}} as any);
+    },{job,projectId});
+  }
+  await publish({id:'crew:real-run',label:'Director picture editor',status:'running'});
+  await page.getByRole('button',{name:'Close project session'}).click();
+  await expect(page.locator('.studio-status').getByRole('alert')).toContainText('Director picture editor is active');
+  await expect(page.locator('.studio')).toBeVisible();
+  await page.getByRole('link',{name:'StudioCut projects'}).click();
+  await page.getByRole('button',{name:'New project',exact:true}).click();
+  await expect(page.getByRole('dialog',{name:'Create a project'})).not.toBeVisible();
+  await publish({id:'crew:real-run',label:'Director picture editor',status:'succeeded'});
+  await page.getByRole('button',{name:'New project',exact:true}).click();
+  const setup=page.getByRole('dialog',{name:'Create a project'});
+  await expect(setup).toBeVisible();
+  // A real queued operation appears after project setup opens. The commit-time check must still refuse.
+  await publish({id:'analysis:real-run',label:'Clip analysis',status:'queued'});
+  await setup.getByRole('button',{name:'Create project'}).click();
+  await expect(setup.getByRole('alert')).toContainText('Clip analysis is active');
+  await setup.getByRole('button',{name:'Close dialog'}).click();
+  await page.getByText('Resume edit',{exact:false}).click();
+  await publish({id:'analysis:real-run',label:'Clip analysis',status:'succeeded'});
+  await publish({id:'export:immutable',label:'Video export',status:'running',mutatesProject:false});
+  let prompts:string[]=[];
+  const deny=async (d:any)=>{prompts.push(d.message());if(d.message().includes('existing snapshot'))await d.dismiss();else await d.accept();};
+  page.on('dialog',deny);
+  await page.getByRole('button',{name:'Close project session'}).click();
+  page.off('dialog',deny);
+  expect(prompts).toHaveLength(2);
+  expect(prompts[1]).toContain('continue in the background');
+  await expect(page.getByText('Guarded project',{exact:true})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Jobs, 1 active'})).toBeVisible();
+  const accept=async(d:any)=>{await d.accept();};
+  page.on('dialog',accept);
+  await page.getByRole('button',{name:'Close project session'}).click();
+  await expect(page).toHaveURL(/#\/projects$/);
+  page.off('dialog',accept);
+  await expect(page.getByText('Guarded project',{exact:true})).toHaveCount(0);
+  await page.getByRole('button',{name:'Jobs, 1 active'}).click();
+  await expect(page.getByRole('dialog',{name:'Job tray'}).getByText('running',{exact:true})).toBeVisible();
+  expect(await page.evaluate(()=>(window as any).guardCancels)).toBe(0);
+});

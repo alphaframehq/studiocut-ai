@@ -63,7 +63,7 @@ function PictureLayer({ asset, clip, trackName, frame, fps, playing, facePlan, a
   const mediaStyle: CSSProperties = faceFocus ? { objectFit: 'cover', objectPosition: `${faceFocus.x*100}% ${faceFocus.y*100}%` } : {};
   useEffect(() => {
     const element = video.current;
-    if (!element || !source) return;
+    if (!element || !source?.url) return;
     // Only the audio-clock mixer owns sound; never unmute the video element.
     element.muted = true;
     const time = sourceFrame / fps;
@@ -92,11 +92,12 @@ function PictureLayer({ asset, clip, trackName, frame, fps, playing, facePlan, a
     <div className="picture-transform" style={{ transform: `translate(${transform.x*100}%, ${transform.y*100}%) scale(${transform.scale})`, opacity: transform.opacity }}>
       <div className="picture-crop">
         <div className="effect-stage picture-zoom" style={{ transform: `scale(${zoom.scale})`, transformOrigin: `${zoom.x*100}% ${zoom.y*100}%`, filter: grade || undefined }}>
-          {source && (asset.kind === 'image'
+          {source?.url && (asset.kind === 'image'
             ? <img key={source.url} ref={image} src={source.url} alt={asset.name} style={mediaStyle} onError={onMediaError} />
             : <video key={source.url} muted ref={video} src={source.url} playsInline preload="auto" style={mediaStyle} onError={onMediaError} />)}
-          {source && !finish?.cube && clip.effects?.lut && <EffectPreview key={`${source.url}:${clip.effects.lut}`} source={asset.kind === 'image' ? image : video} image={asset.kind === 'image'} preset={clip.effects.lut} frame={frame} />}
+          {source?.url && !finish?.cube && clip.effects?.lut && <EffectPreview key={`${source.url}:${clip.effects.lut}`} source={asset.kind === 'image' ? image : video} image={asset.kind === 'image'} preset={clip.effects.lut} frame={frame} />}
           {!source && !sourceError && <span className="picture-status">Loading {asset.name}…</span>}
+          {source && !source.url && <span className="picture-status">No playable address returned for {asset.name}.</span>}
         </div>
       </div>
     </div>

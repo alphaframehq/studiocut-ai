@@ -7,6 +7,8 @@ export type JobUpdate = {
   /** null when an existing process does not expose its project identity. */
   projectId: string | null;
   label: string;
+  /** Defaults to true. Only proven immutable snapshot jobs may continue across project replacement. */
+  mutatesProject?: boolean;
   status: JobStatus;
   detail?: string;
   /** 0 to 1; omit when the producer has no measured progress. */
@@ -23,7 +25,7 @@ export function publishJob(update: JobUpdate) {
   const previous = useJobs.getState().records[update.id];
   const progress = typeof update.progress === 'number' && Number.isFinite(update.progress) && update.progress >= 0 && update.progress <= 1 ? update.progress : undefined;
   const cancel = update.status === 'running' || update.status === 'queued' ? update.cancel : undefined;
-  const unchanged = previous && previous.projectId === update.projectId && previous.label === update.label && previous.status === update.status && previous.detail === update.detail && previous.progress === progress;
+  const unchanged = previous && previous.projectId === update.projectId && previous.label === update.label && previous.mutatesProject === update.mutatesProject && previous.status === update.status && previous.detail === update.detail && previous.progress === progress;
   const updatedAt = update.updatedAt ?? (unchanged ? previous.updatedAt : Date.now());
   if (previous && unchanged && previous.cancel === cancel && previous.updatedAt === updatedAt) return;
   const entry: JobRecord = {...update, progress, cancel, updatedAt};
@@ -37,4 +39,10 @@ export function publishJob(update: JobUpdate) {
 /** Remove only a producer's own entry; do not represent removal as cancellation. */
 export function removeJob(id: string) {
   useJobs.setState(({records}) => { const next={...records}; delete next[id]; return {records:next}; });
+}
+
+/** Unassigned jobs are conservatively relevant to whichever project is being replaced. */
+export function projectReplacementJobs(projectId: string) {
+  const relevant = Object.values(useJobs.getState().records).filter(job => activeJob(job) && (job.projectId === null || job.projectId === projectId));
+  return { mutable: relevant.filter(job => job.mutatesProject !== false), immutable: relevant.filter(job => job.mutatesProject === false) };
 }

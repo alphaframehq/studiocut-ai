@@ -328,7 +328,7 @@ pub fn compile_with_media_root(
     settings: &ExportSettings,
     media_root: Option<&Path>,
 ) -> Result<Compiled, String> {
-    compile_graph(project, settings, media_root, None, true)
+    compile_graph(project, settings, media_root, None, true, false)
 }
 
 /// Render-only section: preserve silent/black gaps and defer the master limiter
@@ -339,7 +339,24 @@ pub(crate) fn compile_section(
     media_root: Option<&Path>,
     frames: u32,
 ) -> Result<Compiled, String> {
-    compile_graph(project, settings, media_root, Some(frames), false)
+    compile_graph(project, settings, media_root, Some(frames), false, false)
+}
+
+/// Independent full-length bed audio, no master limiter (applied after mix).
+pub(crate) fn compile_beds(
+    project: &Project,
+    settings: &ExportSettings,
+    media_root: Option<&Path>,
+    frames: u32,
+) -> Result<Compiled, String> {
+    if project
+        .tracks
+        .iter()
+        .any(|t| t.kind != "audio" && !t.clips.is_empty())
+    {
+        return Err("Continuous bed graph must contain only audio".into());
+    }
+    compile_graph(project, settings, media_root, Some(frames), false, true)
 }
 
 fn compile_graph(
@@ -348,6 +365,7 @@ fn compile_graph(
     media_root: Option<&Path>,
     frames: Option<u32>,
     master: bool,
+    audio_only: bool,
 ) -> Result<Compiled, String> {
     project.validate()?;
     settings.validate()?;
@@ -399,10 +417,14 @@ fn compile_graph(
         proxy_clips: 0,
         total_clips: 0,
     };
-    let mut nodes = vec![format!(
-        "color=c=black:s={w}x{h}:r={r}:d={},format=yuv420p[base0]",
-        number(duration)
-    )];
+    let mut nodes = if audio_only {
+        vec![]
+    } else {
+        vec![format!(
+            "color=c=black:s={w}x{h}:r={r}:d={},format=yuv420p[base0]",
+            number(duration)
+        )]
+    };
     let mut input = 0;
     let mut layer = 0;
     let mut voices = vec![];
@@ -686,7 +708,9 @@ fn compile_graph(
         "[mixed]{master_filter}apad,atrim=duration={}[aout]",
         number(duration)
     ));
-    if project
+    if audio_only {
+        // No picture branch to connect.
+    } else if project
         .tracks
         .iter()
         .any(|t| t.kind == "caption" && enabled(t, &project.tracks) && !t.clips.is_empty())

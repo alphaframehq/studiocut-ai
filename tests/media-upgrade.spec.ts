@@ -74,3 +74,18 @@ test('long-form preflight refuses a continuous layer spanning all cut boundaries
   await page.getByRole('button',{name:'Export',exact:true}).click();
   await expect(page.getByLabel('Render preflight')).toContainText('without a safe cut between them');
 });
+
+test('long-form preflight preserves one continuous stateless audio bed, but refuses stateful crossing', async ({page}) => {
+  const still=imageAsset(2,'still.png',100);
+  const audio={...imageAsset(3,'bed.wav',100),kind:'audio',duration:130,width:null,height:null,videoStream:null,videoCodec:null,audioStream:0,audioCodec:'pcm_s16le',channels:2,sampleRate:48000};
+  const bed={...clip(500,3),duration:129*25};
+  const picture=track(4,'Picture',Array.from({length:129},(_,i)=>clip(100+i,2,i*25)));
+  const bedTrack={...track(5,'Bed',[bed]),kind:'audio'};
+  await open(page,project([still,audio],[picture,bedTrack]));
+  await page.getByRole('button',{name:'Export',exact:true}).click();
+  await expect(page.getByLabel('Render preflight')).toContainText('1 continuous audio bed clip rendered once for uninterrupted sound');
+  const finishing={speed:1,brightness:0,contrast:1,saturation:1,balance:[0,0,0],cube:null,transforms:[],denoise:true,level:false,role:'music',autoDuck:false,gain:1};
+  await open(page,project([still,audio],[picture,{...bedTrack,clips:[{...bed,effects:{zoom:[],lut:null,duck:[],finishing}}]}]));
+  await page.getByRole('button',{name:'Export',exact:true}).click();
+  await expect(page.getByLabel('Render preflight')).toContainText('without a safe cut between them');
+});

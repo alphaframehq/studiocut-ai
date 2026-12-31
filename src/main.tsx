@@ -10,6 +10,7 @@ import { currentRoute, routeForProject, studioHref } from './routes';
 import { ExportModal } from './ExportModal';
 import { SettingsModal } from './SettingsModal';
 import { JobTray } from './JobTray';
+import { projectReplacementJobs } from './jobRegistry';
 import './studio.css';
 
 /** Last-resort guard: a render crash must never take the whole app (and
@@ -141,8 +142,22 @@ function App() {
     }, 2000);
     return () => clearTimeout(timer);
   }, [project, projectPath, saved, locked, autosave, autosaveFailed]);
-  const mayReplace = () =>
-    !locked && (!project || saved || window.confirm('Continue without saving your current changes?'));
+  const mayReplace = (prepareOnly = false) => {
+    const state = useProject.getState();
+    if (state.busy || state.autosaving || state.recovery) return false;
+    if (!state.project) return true;
+    const {mutable, immutable} = projectReplacementJobs(state.project.id);
+    if (mutable.length) {
+      useProject.setState({error: `Cannot close or switch this project while ${mutable.map(job=>job.label).join(', ')} ${mutable.length===1?'is':'are'} active. Finish the operation or use Jobs to request a supported stop first.`});
+      return false;
+    }
+    // Opening a picker or project setup does not replace the project. Run all
+    // confirmations immediately before actual replacement, including after browser selection.
+    if (prepareOnly) return true;
+    if (!state.saved && !window.confirm('Continue without saving your current changes?')) return false;
+    if (immutable.length && !window.confirm(`${immutable.map(job=>job.label).join(', ')} will continue in the background from the existing snapshot. You can monitor or stop it in Jobs. Continue switching or closing this project?`)) return false;
+    return true;
+  };
   const closeProject = async () => {
     if (!mayReplace() || !(await closeProjectSession())) return;
     pendingDeepLink.current = null;
@@ -150,13 +165,13 @@ function App() {
     setRoute({ stage: 'projects' });
   };
   const open = () => {
-    if (mayReplace()) {
+    if (mayReplace(!native)) {
       if (native) void openProject();
       else file.current?.click();
     }
   };
   const start = (canvas: string) => {
-    if (!mayReplace()) return;
+    if (!mayReplace(true)) return;
     setFormat(canvas);
     setName('Untitled project');
     setFps(30);
@@ -262,7 +277,7 @@ function App() {
         hidden
         onChange={(e) => {
           const selected = e.target.files?.[0];
-          if (selected) void openProject(selected);
+          if (selected && mayReplace()) void openProject(selected);
           e.target.value = '';
         }}
       />
@@ -270,6 +285,7 @@ function App() {
         <form
           onSubmit={async (e) => {
             e.preventDefault();
+            if (!mayReplace()) return;
             const [w, h] = format.split('x').map(Number);
             await createProject(name.trim(), w, h, fps);
           }}

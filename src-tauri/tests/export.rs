@@ -705,7 +705,9 @@ fn long_form_export_preserves_picture_and_audio_across_bounded_ranges() {
         .unwrap_err()
         .contains("no safe cut"));
     let output = root.path().join("long.mp4");
-    let initial = manager.start(project, output.clone(), settings).unwrap();
+    let initial = manager
+        .start(project.clone(), output.clone(), settings.clone())
+        .unwrap();
     let result = wait(&manager, initial.id);
     assert_eq!(result.state, "completed", "{result:?}");
     assert!(
@@ -766,6 +768,111 @@ fn long_form_export_preserves_picture_and_audio_across_bounded_ranges() {
                 / 480.0)
                 .sqrt();
             assert!(rms > 0.02, "Audio dropout near frame {boundary}: {rms}");
+        }
+    }
+
+    // A continuous ambient tone is intentionally not phase-aligned to the
+    // scene boundaries. It must run as one complete PCM bed, not restart
+    // at each segment. Existing 440Hz shot tones remain in the same mix.
+    let bed_path = root.path().join("bed.wav");
+    assert!(Command::new(ffmpeg_path())
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=733:sample_rate=48000:duration=7",
+            "-c:a",
+            "pcm_s16le"
+        ])
+        .arg(&bed_path)
+        .status()
+        .unwrap()
+        .success());
+    let bed = import_media(&root.path().join("cache"), &bed_path).unwrap();
+    project.assets.push(bed.clone());
+    project.tracks.push(Track {
+        id: Uuid::new_v4(),
+        name: "Ambient bed".into(),
+        kind: "audio".into(),
+        muted: false,
+        solo: false,
+        locked: false,
+        clips: vec![Clip {
+            id: Uuid::new_v4(),
+            asset_id: bed.id,
+            link_id: None,
+            start: 0,
+            source_in: 0,
+            duration: 195,
+            caption: None,
+            effects: None,
+        }],
+    });
+    // Without a state-safe split, these effects can be carried through a
+    // complete short clip but cannot be silently moved to the bed path.
+    for finishing in [
+        Finishing {
+            denoise: true,
+            ..Default::default()
+        },
+        Finishing {
+            level: true,
+            ..Default::default()
+        },
+        Finishing {
+            speed: 0.5,
+            ..Default::default()
+        },
+    ] {
+        let mut stateful = project.clone();
+        stateful.tracks[2].clips[0].effects = Some(Effects {
+            finishing: Some(finishing),
+            ..Default::default()
+        });
+        assert!(manager
+            .start(stateful, root.path().join("stateful.mp4"), settings.clone())
+            .unwrap_err()
+            .contains("no safe cut"));
+    }
+    let output = root.path().join("bed-master.mp4");
+    let job = manager.start(project, output.clone(), settings).unwrap();
+    let result = wait(&manager, job.id);
+    assert_eq!(result.state, "completed", "{result:?}");
+    assert!(
+        result
+            .disclosure
+            .contains("1 continuous audio bed clips rendered once"),
+        "{result:?}"
+    );
+    let probe = Command::new(ffmpeg_path())
+        .args(["-v", "error", "-i"])
+        .arg(&output)
+        .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let samples: Vec<f32> = probe
+        .stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert!(samples.len() >= 195 * 1600);
+    // Coherent tone projection over a 960-sample window before and after
+    // every new range seam. A restart produces a phase jump; a missing bed
+    // produces near-zero projection. Allow normal AAC/limiter variation.
+    for boundary in [45usize, 90, 135, 180] {
+        let center = boundary * 1600;
+        for start in [center - 960, center] {
+            let projection = (start..start + 960)
+                .map(|i| {
+                    samples[i] as f64 * (std::f64::consts::TAU * 733.0 * i as f64 / 48_000.0).sin()
+                })
+                .sum::<f64>()
+                / 960.0;
+            assert!(projection>0.02,"Missing/restarted continuous bed at frame {boundary}, sample {start}: {projection}");
         }
     }
 }
