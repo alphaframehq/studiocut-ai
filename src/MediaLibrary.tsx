@@ -6,12 +6,14 @@ import type { Asset, Project } from './project';
 import { validateProject } from './project';
 import { timelineEnd } from './timeline';
 import { attachMedia } from './playback';
+import { SourceMonitor } from './SourceMonitor';
 
 type Preview = { thumbnail: number[] | null; peaks: number[] | null };
 function MediaCard({ asset, missing, bins }: { asset: Asset; missing: boolean; bins: string[] }) {
   const { busy, renameAsset, removeAsset, relinkAsset } = useProject();
   const [preview, setPreview] = useState<{ image?: string; peaks?: number[] }>({});
   const [error, setError] = useState('');
+  const [sourceOpen, setSourceOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [nameDraft, setNameDraft] = useState(asset.name);
   const [relinkPath, setRelinkPath] = useState('');
@@ -59,10 +61,11 @@ function MediaCard({ asset, missing, bins }: { asset: Asset; missing: boolean; b
     <details><summary>Organize in bins</summary><div className="media-bin"><label>Bin<select aria-label={`Bin for ${asset.name}`} value={binDraft} onChange={e => setBinDraft(e.target.value)}><option value="">Unsorted</option>{bins.map(b => <option key={b} value={b}>{b}</option>)}</select></label><label>New bin<input aria-label={`New bin for ${asset.name}`} value={newBin} onChange={e => setNewBin(e.target.value)} placeholder="New bin name…" maxLength={80} /></label><button className="button secondary" onClick={() => void applyBin()} disabled={!newBin.trim() && binDraft === (asset.bin ?? '')}>Set bin</button></div></details>
     {error && <p className="error">{error}</p>}
     {missing && <p className="error" role="alert">Source file missing — moved or deleted. Relink it to use this media again.</p>}
-    <div className="media-card-actions"><button className="button primary" disabled={missing||busy} onClick={() => {
+    <div className="media-card-actions"><button className="button secondary" disabled={missing||busy} onClick={()=>setSourceOpen(true)}>Open source monitor</button><button className="button primary" disabled={missing||busy} onClick={() => {
       const {project,edit}=useProject.getState();
       if(project)void edit({type:'addClip',assetId:asset.id,start:timelineEnd(project.tracks)});
     }}>Append to timeline</button><button disabled={missing||busy} className="button secondary" onClick={() => { const { edit, frame } = useProject.getState(); void edit({ type: 'addClip', assetId: asset.id, start: Math.round(frame) }); }} title="Place on a free compatible track; does not move other clips">Place at playhead</button><button disabled={missing||busy} className="button secondary" title="Insert at a clear edit boundary; shift downstream clips across all tracks; timeline markers stay fixed" onClick={() => { const { edit, frame } = useProject.getState(); void edit({ type: 'addClip', assetId: asset.id, start: Math.round(frame), mode: 'insert' }); }}>Insert & ripple</button><button className="text-button" draggable onDragStart={e => e.dataTransfer.setData('application/studiocut-asset', asset.id)}>Drag to a track</button><button className="text-button" onClick={() => { setNameDraft(asset.name); setRenaming(!renaming); }}>Rename</button><button className="text-button" onClick={() => { if (window.confirm(`Remove "${asset.name}" from the project? The original file stays untouched. Clips using it must be removed first.`)) void removeAsset(asset.id); }}>Delete</button>{!native && <label>Reattach original for playback<input aria-label={`Reattach ${asset.name}`} type="file" onChange={e => { const file = e.target.files?.[0]; if (file) { try { attachMedia(asset, file); setError(''); useProject.setState({ message: `${asset.name} attached for this session.` }); } catch (error) { setError(String(error)); } } }} /></label>}</div>
+    {sourceOpen && <SourceMonitor asset={asset} close={()=>setSourceOpen(false)} />}
     {renaming && <form className="media-rename" onSubmit={e => { e.preventDefault(); if (nameDraft.trim() && nameDraft.trim() !== asset.name) void renameAsset(asset.id, nameDraft.trim()); setRenaming(false); }}><label>Rename media<input aria-label={`Rename ${asset.name}`} value={nameDraft} onChange={e => setNameDraft(e.target.value)} maxLength={120} /></label><button className="button secondary" type="submit">Save name</button><button className="text-button" type="button" onClick={() => setRenaming(false)}>Cancel</button></form>}
     {missing && native && <form className="media-relink" onSubmit={e => { e.preventDefault(); if (relinkPath.trim()) void relinkAsset(asset.id, relinkPath.trim()); }}><label>New location (absolute path)<input aria-label={`Relink ${asset.name}`} value={relinkPath} onChange={e => setRelinkPath(e.target.value)} placeholder="/new/location/clip.mp4" spellCheck={false} /></label><button className="button secondary" type="submit" disabled={!relinkPath.trim()}>Relink</button></form>}
   </article>;

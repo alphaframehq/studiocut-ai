@@ -24,6 +24,29 @@ export function Timeline() {
   const [handles, setHandles] = useState(6);
   const [razor, setRazor] = useState(false);
   const [snapping, setSnapping] = useState(true);
+  const [batch, setBatch] = useState(false);
+  const [batchIds, setBatchIds] = useState<Set<string>>(new Set());
+  const [batchOffset, setBatchOffset] = useState(1);
+  const liveBatchIds = project?.tracks.flatMap(t => t.clips).filter(c => batchIds.has(c.id)).map(c => c.id) ?? [];
+  function toggleBatchClip(c: Clip) {
+    if (!project || busy) return;
+    const ids = project.tracks.flatMap(t => t.clips).filter(other => other.id === c.id || (c.linkId !== null && other.linkId === c.linkId)).map(other => other.id);
+    setBatchIds(prev => {
+      const next = new Set(prev);
+      const remove = ids.every(id => prev.has(id));
+      for (const id of ids) if (remove) next.delete(id); else next.add(id);
+      return next;
+    });
+  }
+  async function batchRemove() {
+    if (!liveBatchIds.length || busy || !window.confirm(`Delete ${liveBatchIds.length} selected clips, including linked picture and audio? Other clips will not move.`)) return;
+    await edit({type:'removeMany',clipIds:liveBatchIds});
+    if (!useProject.getState().error) setBatchIds(new Set());
+  }
+  function setBatchMode() {
+    setBatch(!batch); setBatchIds(new Set()); setRazor(false);
+    useProject.setState({selected:null,playing:false});
+  }
   const [zoom, setZoom] = useState(36);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [drag, setDrag] = useState<{
@@ -68,16 +91,17 @@ export function Timeline() {
         seek(Math.min(end, Math.round(frame) + (event.key === 'ArrowLeft' ? -amount : amount)));
       }
       if (event.repeat) return;
-      if (selected && letter === 's') void edit({ type: 'split', clipId: selected, frame: Math.round(frame) });
+      if (batch && event.key === 'Delete') { event.preventDefault(); void batchRemove(); return; }
+      if (!batch && selected && letter === 's') void edit({ type: 'split', clipId: selected, frame: Math.round(frame) });
       if (letter === 'm') {
         event.preventDefault();
         void addMarker(frame);
       }
-      if (selected && event.key === 'Delete') void edit({ type: 'remove', clipId: selected });
+      if (!batch && selected && event.key === 'Delete') void edit({ type: 'remove', clipId: selected });
     };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [project, frame, selected, undo, edit, seek, busy, addMarker]);
+  }, [project, frame, selected, undo, edit, seek, busy, addMarker, batch, batchIds]);
   useEffect(() => {
     const viewport = scrollRef.current;
     if (!viewport || !project || (!playing && !selected)) return;
@@ -98,7 +122,7 @@ export function Timeline() {
   const width = Math.max(1, (end / fps + 5) * zoom);
   const interval = Math.max(1, Math.ceil(60 / zoom), Math.ceil(end / fps / 1000));
 
-  const clip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === selected);
+  const clip = batch ? undefined : project.tracks.flatMap((t) => t.clips).find((c) => c.id === selected);
   function overlap(type: 'jCut' | 'lCut') {
     if (!clip?.linkId || !project) return;
     void applyEdl({
@@ -114,6 +138,7 @@ export function Timeline() {
       (t) => t.locked && t.clips.some((other) => other.id === c.id || (c.linkId && other.linkId === c.linkId)),
     );
   function begin(event: React.PointerEvent, c: Clip, edge?: 'in' | 'out') {
+    if (batch) { event.stopPropagation(); return; }
     if (busy || isLocked(c)) return;
     event.stopPropagation();
     useProject.setState({ selected: c.id, playing: false });
@@ -241,7 +266,7 @@ export function Timeline() {
             return (
               <div
                 key={c.id}
-                className={`timeline-clip ${track.kind} ${selected === c.id ? 'selected' : ''}`}
+                className={`timeline-clip ${track.kind} ${(batch ? batchIds.has(c.id) : selected === c.id) ? 'selected' : ''}`}
                 style={{ left: (start / fps) * zoom, width: Math.max(4, (duration / fps) * zoom) }}
                 onPointerDown={(event) => begin(event, c)}
                 onPointerMove={move}
@@ -251,7 +276,7 @@ export function Timeline() {
                 <button
                   className="trim-handle in"
                   aria-label={`Trim start ${asset.name} ${track.name}`}
-                  disabled={isLocked(c)}
+                  disabled={batch || isLocked(c)}
                   onPointerDown={(event) => begin(event, c, 'in')}
                   onKeyDown={(event) => {
                     if (event.key.startsWith('Arrow')) {
@@ -269,7 +294,8 @@ export function Timeline() {
                 <button
                   className="clip-label"
                   aria-label={`Select ${asset.name} on ${track.name} at frame ${c.start}`}
-                  onClick={() => useProject.setState({ selected: c.id })}
+                  aria-pressed={batch ? batchIds.has(c.id) : undefined}
+                  onClick={() => batch ? toggleBatchClip(c) : useProject.setState({ selected: c.id })}
                 >
                   {c.linkId ? '↔ ' : ''}
                   {c.caption
@@ -283,7 +309,7 @@ export function Timeline() {
                 <button
                   className="trim-handle out"
                   aria-label={`Trim end ${asset.name} ${track.name}`}
-                  disabled={isLocked(c)}
+                  disabled={batch || isLocked(c)}
                   onPointerDown={(event) => begin(event, c, 'out')}
                   onKeyDown={(event) => {
                     if (event.key.startsWith('Arrow')) {
@@ -319,7 +345,8 @@ export function Timeline() {
           <Redo2 size={15} />
         </button>
         <button aria-label="Snap to clip edges" aria-pressed={snapping} onClick={() => setSnapping(v => !v)}>Snap</button>
-        <button aria-label="Razor tool" aria-pressed={razor} onClick={() => setRazor(!razor)}>
+        <button aria-label="Multi-select clips" aria-pressed={batch} onClick={setBatchMode}>Multi-select</button>
+        <button aria-label="Razor tool" disabled={batch} aria-pressed={razor} onClick={() => setRazor(!razor)}>
           <Scissors size={15} /> Razor
         </button>
         <button
@@ -399,6 +426,14 @@ export function Timeline() {
           />
         </label>
       </div>
+      {batch && <div role="group" aria-label="Batch editing" className="batch-editor">
+        <strong>{liveBatchIds.length} selected (linked pairs included)</strong>
+        <label>Batch offset frames<input aria-label="Batch offset frames" type="number" step={1} value={Number.isNaN(batchOffset)?'':batchOffset} onChange={e=>setBatchOffset(e.currentTarget.valueAsNumber)}/></label>
+        <button disabled={busy || !liveBatchIds.length || !Number.isInteger(batchOffset) || batchOffset===0} onClick={()=>void edit({type:'moveMany',clipIds:liveBatchIds,delta:batchOffset})}>Move selected</button>
+        <button disabled={busy || !liveBatchIds.length} onClick={()=>void batchRemove()}>Delete selected clips</button>
+        <button disabled={!liveBatchIds.length} onClick={()=>setBatchIds(new Set())}>Clear selection</button>
+        <span>Click clip labels to select; trim and single-clip tools are disabled. Moves preserve relative timing and reject conflicts atomically.</span>
+      </div>}
       <div className="transport">
         <button
           aria-label="Previous edit"
@@ -491,7 +526,7 @@ export function Timeline() {
           )}
         </div>
       </div>
-      {clip && (
+      {!batch && clip && (
         <div className="clip-inspector" key={`${clip.id}-${project.revision}`}>
           <strong>Selected clip {clip.linkId ? '· linked A/V' : ''}</strong>
           <label>

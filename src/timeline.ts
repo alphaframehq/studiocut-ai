@@ -10,13 +10,15 @@ export type Clip = { id: string; assetId: string; linkId: string | null; start: 
 export type Track = { id: string; name: string; kind: 'video' | 'audio' | 'caption'; muted: boolean; solo: boolean; locked: boolean; clips: Clip[] };
 export type Edit =
   | { type: 'addTrack'; kind: Track['kind'] }
-  | { type: 'addClip'; assetId: string; start: number; trackId?: string; mode?: 'place' | 'insert' }
+  | { type: 'addClip'; assetId: string; start: number; trackId?: string; mode?: 'place' | 'insert'; sourceIn?: number; duration?: number }
   | { type: 'reorderTrack'; trackId: string; direction: -1 | 1 }
   | { type: 'renameTrack'; trackId: string; name: string }
   | { type: 'move'; clipId: string; start: number }
   | { type: 'trim'; clipId: string; edge: 'in' | 'out'; frame: number }
   | { type: 'split'; clipId: string; frame: number }
   | { type: 'remove'; clipId: string }
+  | { type: 'removeMany'; clipIds: string[] }
+  | { type: 'moveMany'; clipIds: string[]; delta: number }
   | { type: 'toggle'; trackId: string; flag: 'muted' | 'solo' | 'locked' };
 export const HISTORY_LIMIT = 50;
 export function newId() {
@@ -34,6 +36,10 @@ export function sourceOffset(clip: Clip, frames: number): number {
 export const timelineEnd = (tracks: Track[]) => Math.max(0, ...tracks.flatMap(t => t.clips.map(c => c.start + c.duration)));
 export const audible = (track: Track, tracks: Track[]) => !track.muted && (!tracks.some(t => t.kind === track.kind && t.solo) || track.solo);
 
+/** Project-rate frame units: the native compiler converts these to source time. */
+export function sourceFrameLimit(asset: Project['assets'][number], fps: number): number {
+  return asset.kind === 'image' ? 21600 * fps : Math.floor((asset.duration ?? 0) * fps);
+}
 export function editTimeline(project: Project, edit: Edit): Project {
   const next = structuredClone(project);
   next.schemaVersion = project.schemaVersion >= 6 ? 6 : project.schemaVersion >= 5 ? 5 : project.schemaVersion >= 4 ? 4 : 3;
@@ -66,8 +72,12 @@ export function editTimeline(project: Project, edit: Edit): Project {
   } else if (edit.type === 'addClip') {
     const asset = next.assets.find(a => a.id === edit.assetId);
     if (!asset) throw new Error('Media not found.');
-    const duration = asset.kind === 'image' ? project.settings.fps * 5 : Math.floor(asset.duration! * project.settings.fps);
-    if (!duration) throw new Error('Media is shorter than one project frame.');
+    const limit = sourceFrameLimit(asset, project.settings.fps);
+    const sourceIn = edit.sourceIn ?? 0;
+    const duration = edit.duration ?? (asset.kind === 'image' ? project.settings.fps * 5 : limit - sourceIn);
+    if (!Number.isSafeInteger(sourceIn) || !Number.isSafeInteger(duration) || sourceIn < 0 || duration <= 0 || sourceIn + duration > limit || (asset.kind === 'image' && sourceIn !== 0)) {
+      throw new Error('Invalid marked source range: choose an In before Out within the source bounds.');
+    }
     if (edit.mode === 'insert') {
       // Boundary-only insertion is atomic across picture, sound and captions.
       // Refuse cuts through clips rather than silently split or detach material.
@@ -86,7 +96,21 @@ export function editTimeline(project: Project, edit: Edit): Project {
       if (edit.trackId && kind === kinds[0] && (!track || track.kind !== kind || track.locked)) throw new Error('Choose an unlocked matching track.');
       track ??= tracks.find(t => t.kind === kind && !t.locked && t.clips.every(c => edit.start + duration <= c.start || edit.start >= c.start + c.duration));
       track ??= addTrack(kind);
-      track.clips.push({ id: newId(), assetId: asset.id, linkId, start: edit.start, sourceIn: 0, duration });
+      track.clips.push({ id: newId(), assetId: asset.id, linkId, start: edit.start, sourceIn, duration });
+    }
+  } else if (edit.type === 'removeMany' || edit.type === 'moveMany') {
+    const all = tracks.flatMap(track => track.clips.map(clip => ({track,clip})));
+    const ids = new Set(edit.clipIds);
+    if (!ids.size || [...ids].some(id => !all.some(({clip}) => clip.id === id))) throw new Error('Select existing clips first.');
+    const links = new Set(all.filter(({clip}) => ids.has(clip.id) && clip.linkId).map(({clip}) => clip.linkId));
+    const group = all.filter(({clip}) => ids.has(clip.id) || (clip.linkId && links.has(clip.linkId)));
+    if (group.some(({track}) => track.locked)) throw new Error('Unlock every selected and linked track first.');
+    if (edit.type === 'moveMany') {
+      if (!Number.isSafeInteger(edit.delta) || edit.delta === 0) throw new Error('Enter a non-zero whole-frame offset.');
+      for (const {clip} of group) clip.start += edit.delta;
+    } else {
+      const remove = new Set(group.map(({clip}) => clip.id));
+      for (const track of tracks) track.clips = track.clips.filter(clip => !remove.has(clip.id));
     }
   } else {
     const selected = tracks.flatMap(t => t.clips).find(c => c.id === edit.clipId);
