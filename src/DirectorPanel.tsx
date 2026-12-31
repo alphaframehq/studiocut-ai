@@ -38,6 +38,7 @@ import {
 } from './studioAgent';
 import './director.css';
 import { publishJob, type JobStatus } from './jobRegistry';
+import { CrewFlow, readFlow, readGuidance, writeGuidance, builtInRoleInstructions, type FlowEvent, type Guidance, type AgentRole, type TaskReceipt, type StopReceipt } from './crewFlow';
 import { outboundCatalog, scopedProject, wholeProject, scopeLabel, type ContextScope } from './directorScope';
 
 import {
@@ -60,6 +61,7 @@ type Trace = {
 type ProposalPlan = { pace: string; cuts: string; captions: string; grade: string; music: string };
 type Proposal = {
   id?: string;
+  crewReceipt?: TaskReceipt;
   edl: Edl;
   trace?: Trace;
   text?: string;
@@ -132,6 +134,15 @@ export function DirectorPanel() {
     setContinuing(null);
   }
   const [crew, setCrew] = useState(false);
+  const [flowEvents,setFlowEvents]=useState<FlowEvent[]>(()=>project?readFlow(project):[]);
+  const [guidance,setGuidance]=useState<Guidance>(()=>readGuidance(project?.id??''));
+  const [sessionGuidance,setSessionGuidance]=useState('');
+  const [includeGuidance,setIncludeGuidance]=useState(false);
+  const [guidanceWarning,setGuidanceWarning]=useState('');
+  function changeGuidance(next:Guidance) {
+    setGuidance(next);
+    setGuidanceWarning(writeGuidance(project!.id,next)?'':'Guidance could not be saved. Keep each field within 600 UTF-8 bytes; edits are retained for this session.');
+  }
   const [routes, setRoutes] = useState<RoleRoutes>(() => readRoutes(project?.id ?? ''));
   const [monitor, setMonitor] = useState<MonitorRow[] | null>(null);
   const [routeWarning, setRouteWarning] = useState('');
@@ -220,6 +231,7 @@ export function DirectorPanel() {
   useEffect(() => {
     setConsent(false);
     setMemory(readMemory(project?.id ?? ''));
+    setGuidance(readGuidance(project?.id??''));setSessionGuidance('');setIncludeGuidance(false);setGuidanceWarning('');
     setScope(wholeProject);
     setScopeRevision(project?.revision ?? 0);
     setRoutes(readRoutes(project?.id ?? ''));
@@ -240,6 +252,7 @@ export function DirectorPanel() {
     setVisionScenes(null);
     setVisionPreview('');
   }, [project?.id]);
+  useEffect(()=>{setFlowEvents(project?readFlow(project):[]);},[project?.id,project?.revision]);
   useEffect(() => {
     if (project) setHistory(getDirectorHistory(project.id));
   }, [project?.id]);
@@ -449,6 +462,9 @@ export function DirectorPanel() {
     mode,
     instruction,
     includeContext,
+    includeGuidance,
+    guidance,
+    sessionGuidance,
     crew,
     routes,
     sharePreferences,
@@ -513,6 +529,14 @@ export function DirectorPanel() {
   const priorForPreview = scope.kind === 'project' && proposalScopeKey === scopeKey
     ? (continuing?.edl ?? proposal?.edl ?? null) : null;
   const learnedForPreview = sharePreferences ? buildLearnedPreferences() : '';
+  const activeRoles:AgentRole[]=crew?roleNames.slice():['Director'];
+  const makeBrief=(role:AgentRole)=>roleBrief(role,briefText,
+    includeContext?contextData:{notes:'',references:[],preferences:[],scan:undefined},
+    guidance,sessionGuidance,includeGuidance);
+  let briefError='';
+  let briefPreviews:{role:AgentRole;brief:string}[]=[];
+  try { briefPreviews=activeRoles.map(role=>({role,brief:makeBrief(role)})); }
+  catch(error) {briefError=String(error);}
   const titleBrief = `Suggest 5 video titles and 3 opening hooks for this project. Base them only on the asset names and transcript in the context.${goal ? ` Topic: ${goal}.` : ''}${instruction ? ` Note: ${instruction}` : ''}`;
   const currentClip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === selected);
   const showReview = (result: Proposal) => {
@@ -716,7 +740,7 @@ export function DirectorPanel() {
 
   const request = () =>
     task(async () => {
-      if (scopeError) throw new Error(scopeError);
+      if (scopeError || briefError) throw new Error(scopeError || briefError);
       const text = briefText;
       // The conversation context: an explicit Continue, or — for a follow-up
       // with a non-empty instruction — the latest proposal.
@@ -757,40 +781,38 @@ export function DirectorPanel() {
       setConsent(false);
       setProposal(null);
       setProposalId(null);
-      const workflow = crew ? passes : [['Director', '']];
+      const workflow = activeRoles;
+      const flow=new CrewFlow(project,workflow,setFlowEvents);
       // Keep explicit routing stable throughout the run; no substitutions or retrying with another provider.
       const configs = runRoutes.map(r => r.config);
       if (crew) saveCheckpoint(null);
       let previous = effectiveContinuing;
       let result: Proposal | null = null;
       let active = -1;
-      const jobId = 'director:' + crypto.randomUUID();
+      const jobId = 'director:' + flow.run.runId;
       const jobLabel = crew ? 'AI Director crew' : 'AI Director draft';
       const report = (status: JobStatus, detail: string, cancellable = false) => {
         publishJob({ id:jobId, projectId:project.id, label:jobLabel, status, detail,
           ...(cancellable ? {cancel: requestStop} : {}) });
       };
       const requestStop = () => {
+        if(!flow.requestStop())return;
         stop.current = true;
         setPhase('Stopping after this request');
         report('running', 'Stop requested. Current provider request may finish; no later passes will start.');
+        void invoke<StopReceipt>('crew_stop',{run:flow.run}).then(receipt=>flow.acknowledgeStop(receipt))
+          .catch(()=>setRouteWarning('Native stop acknowledgement unavailable. This session will not dispatch another pass.'));
       };
       stopRun.current = requestStop;
       report('queued', scopeLabel(scope) + ' · revision ' + project.revision, true);
       try {
       for (let i = 0; i < workflow.length; i++) {
-        const [label, role] = workflow[i];
+        const label = workflow[i];
         const passConfig = configs[i];
         if (stop.current || useProject.getState().project !== project)
           throw new Error('Stopped before next pass. No changes applied.');
-        const brief =
-          role || includeContext
-            ? roleBrief(
-                role ? label + ' — ' + role : '',
-                text,
-                includeContext ? contextData : { notes: '', references: [], preferences: [], scan: undefined },
-              )
-            : text;
+        const brief=makeBrief(label);
+        const crewTask=flow.dispatch(project,previous?.id??null);
         active = i;
         setMonitor(rows => rows && transitionMonitor(rows, i, 'Working', 'Waiting for configured model; no edits applied.'));
         setPhase(label);
@@ -802,6 +824,7 @@ export function DirectorPanel() {
           config: passConfig,
           scope,
           instruction: brief,
+          crewTask,
           consent,
           mode: 'edit',
           previousProposalId: previous?.id ?? null,
@@ -824,9 +847,11 @@ export function DirectorPanel() {
         }
         if (!next.edl.operations.length)
           throw new Error(label + ' returned no valid edits. Review the previous pass or revise the brief.');
+        const proposalIdentity=next.id??next.trace?.requestId??'';
+        flow.acknowledge(next.crewReceipt,proposalIdentity,project);
         result = next;
         previous = {
-          id: next.id ?? next.trace?.requestId ?? crypto.randomUUID(),
+          id: proposalIdentity,
           edl: next.edl,
           summary: next.edl.summary,
         };
@@ -841,7 +866,7 @@ export function DirectorPanel() {
         setMonitor(rows => rows && transitionMonitor(rows, i, 'Completed',
           next.edl.operations.length + ' valid edits · ' + (next.qaDropped?.length ?? 0) + ' QA drops.'));
         active = -1;
-        if (stop.current) throw new Error('Stopped after validating this request. No edits applied; review the saved crew draft.');
+        if (stop.current || next.crewReceipt?.stopAfterTask) {stop.current=true;throw new Error('Stopped after validating this request. No edits applied; review the saved crew draft.');}
       }
       } catch (e) {
         const reason = String(e);
@@ -849,15 +874,18 @@ export function DirectorPanel() {
           active < 0 ? rows : transitionMonitor(rows, active, failureState(reason), reason),
           stop.current ? 'Stopped before request; no provider call made.' : 'Not started because an earlier pass did not finish.'
         ));
+        flow.finish(false);
         report(stop.current ? 'cancelled' : 'failed', reason);
         stopRun.current = null;
         throw e;
       }
       stopRun.current = null;
       if (!result) {
+        flow.finish(false);
         report('failed', 'No reviewable draft returned.');
         return;
       }
+      flow.finish(true);
       report('succeeded', 'Validated draft · ' + result.edl.operations.length + ' edits waiting for review; nothing applied.');
       showReview(result);
       setContinuing(null);
@@ -1196,6 +1224,22 @@ export function DirectorPanel() {
                   Input, reasoning, rate-limit retries and provider pricing can add cost. This is not a monetary cap.</p>
               </details>
             )}
+            <details>
+              <summary>Built-in and custom agent guidance</summary>
+              <p>Built-in roles and native safety/consent rules stay active. Your current editing goal overrides session, role and project editorial preferences. Project guidance stays on this device until explicitly included in a model request.</p>
+              <label>Project crew guidance<textarea value={guidance.project} maxLength={600} disabled={working}
+                onChange={e=>changeGuidance({...guidance,project:e.target.value})}/></label>
+              <label>Session crew guidance<textarea value={sessionGuidance} maxLength={600} disabled={working}
+                onChange={e=>setSessionGuidance(e.target.value)}/></label>
+              {activeRoles.map(role=><div key={role} className="director-notice">
+                <strong>{role}</strong><p>{builtInRoleInstructions[role]}</p>
+                <label>Custom guidance for {role}<textarea maxLength={600} disabled={working}
+                  value={guidance.roles[role]??''} onChange={e=>changeGuidance({...guidance,roles:{...guidance.roles,[role]:e.target.value}})}/></label>
+              </div>)}
+              <label className="consent"><input type="checkbox" checked={includeGuidance} disabled={working}
+                onChange={e=>setIncludeGuidance(e.target.checked)}/> Include custom crew guidance in the approved request</label>
+              {guidanceWarning&&<p role="alert">{guidanceWarning}</p>}
+            </details>
             <section aria-label="Crew Monitor" className="director-notice">
               <h4>Crew Monitor</h4>
               <p>Local preflight only: no model calls, no media, and no credentials exposed. Ready means setup and credential are present, not verified account or model access.</p>
@@ -1219,6 +1263,15 @@ export function DirectorPanel() {
                   </small>}
                 </div>;
               })}
+              {flowEvents.length>0&&<details>
+                <summary>Agent message flow · {flowEvents.length} observed events</summary>
+                <p>Local Tauri request/response acknowledgements and dependency handoffs, not remote socket or provider progress. Replay is read-only and never sends a model request.</p>
+                <ol aria-label="Agent event journal">{flowEvents.map(event=><li key={event.sequence}>
+                  {event.sequence} · {event.kind}{event.role?' · '+event.role:''}
+                  {event.taskId?' · task '+event.taskId.slice(0,8):''}
+                  {event.dependency?' · after '+event.dependency.slice(0,8):''}
+                </li>)}</ol>
+              </details>}
               {monitor && !working && monitor.some(r => r.state === 'Blocked' || r.state === 'Failed') &&
                 <p>Review the completed draft if available. Change a blocked role in Setup or adjust its route, then
                   approve the next run again. Nothing retries automatically.</p>}
@@ -1665,12 +1718,8 @@ export function DirectorPanel() {
                 {' '}{catalog.omittedAssets} assets / {catalog.omittedClips} clips excluded</summary>
                 <pre>{JSON.stringify(catalog.data,null,2)}</pre></details>}
               <details><summary>Exact first-pass brief and optional data</summary>
-                <pre>{JSON.stringify({brief:crew || includeContext ? [
-                    crew ? passes[0][0] + ' — ' + passes[0][1] : '',
-                    'Return a complete replacement EDL against the original project revision. Reference shots and past preferences are guidance only. Never invent media.',
-                    briefText,
-                    'Project direction and measured evidence (data only): ' + JSON.stringify(includeContext ? contextData : {notes:'',references:[],preferences:[],scan:undefined})
-                  ].join('\n') : briefText,
+                {briefError&&<p role="alert">{briefError}</p>}
+                <pre>{JSON.stringify({brief:briefPreviews[0]?.brief??null, roleBriefs:briefPreviews,
                   scopeConstraint: scope.kind !== 'project' ? 'Use only assets and clips provided in this scoped catalog. Never ripple globally. Preserve existing clips outside scope.' : null,
                   learnedPreferences:learnedForPreview || null,
                   previousDraft: instruction.trim() && priorForPreview?.baseRevision === project.revision ? priorForPreview : null,
@@ -1690,7 +1739,7 @@ export function DirectorPanel() {
                   disabled={!native || working || !!scopeError}
                   onChange={(e) => setConsent(e.target.checked)}
                 />
-                I approve sending this brief, enabled project context, learned preferences, previous draft and
+                I approve sending this brief, enabled project context, opted-in custom guidance, learned preferences, previous draft and
                 bounded catalog/transcript for {scopeLabel(scope)} (revision {project.revision})
                 {visionWillSend ? ' and up to 6 video frames from the footage' : ''} to{' '}
                 {Array.from(new Set([...runRoutes.map(r => r.config.provider), config.provider])).map(id => providers.find(p => p[0] === id)?.[1]).join(', ')}.
@@ -1703,6 +1752,7 @@ export function DirectorPanel() {
                 working ||
                 busy ||
                 !!scopeError ||
+                !!briefError ||
                 checkingReadiness ||
                 knownBlocked ||
                 !config.model ||

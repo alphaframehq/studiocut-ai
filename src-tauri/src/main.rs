@@ -107,6 +107,7 @@ fn analysis_snapshot(
 
 #[derive(Default)]
 struct AiState {
+    crew_registry: studiocut_ai::crew_flow::CrewRegistry,
     credentials: studiocut_ai::credentials::Credentials,
     director: studiocut_ai::director::Director,
 }
@@ -264,6 +265,7 @@ async fn director_propose(
     learned_preferences: Option<String>,
     vision: studiocut_ai::director::VisionRequest,
     scope: Option<studiocut_ai::director::ContextScope>,
+    crew_task: Option<studiocut_ai::crew_flow::TaskEnvelope>,
 ) -> Result<studiocut_ai::director::Proposal, String> {
     use tauri::Manager;
     license_gate(&app)?;
@@ -281,9 +283,20 @@ async fn director_propose(
         _ => None,
     };
     let project = analysis_snapshot(&state, project_id, revision)?;
+    if crew_task.is_some() && mode != "edit" {
+        return Err("Crew task requires edit mode".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let ai = app.state::<AiState>();
-        ai.director.propose_scoped(
+        if let Some(task) = &crew_task {
+            ai.crew_registry.accept(
+                task,
+                project_id,
+                revision,
+                previous.as_ref().map(|p| (p.id.as_str(), &p.edl)),
+            )?;
+        }
+        let result = ai.director.propose_scoped(
             &ai.credentials,
             &project,
             config,
@@ -294,10 +307,44 @@ async fn director_propose(
             learned_preferences,
             vision,
             scope.unwrap_or_default(),
-        )
+        );
+        match (crew_task, result) {
+            (Some(task), Ok(mut proposal)) => {
+                let outcome = (|| {
+                    let current = app.state::<Workspace>();
+                    analysis_snapshot(&current, project_id, revision)?;
+                    ai.crew_registry
+                        .complete(&task, &proposal.trace.request_id, &proposal.edl)
+                })();
+                match outcome {
+                    Ok(receipt) => {
+                        proposal.crew_receipt = Some(receipt);
+                        Ok(proposal)
+                    }
+                    Err(error) => {
+                        ai.crew_registry.fail(&task);
+                        Err(error)
+                    }
+                }
+            }
+            (Some(task), Err(error)) => {
+                ai.crew_registry.fail(&task);
+                Err(error)
+            }
+            (None, result) => result,
+        }
     })
     .await
     .map_err(|_| "Director task failed".to_string())?
+}
+
+#[tauri::command]
+fn crew_stop(
+    app: tauri::AppHandle,
+    run: studiocut_ai::crew_flow::RunIdentity,
+) -> Result<studiocut_ai::crew_flow::StopReceipt, String> {
+    use tauri::Manager;
+    app.state::<AiState>().crew_registry.stop(run)
 }
 
 /// List chat models for a Director provider. The API key is per-call
@@ -1530,6 +1577,7 @@ fn main() {
             director_credential,
             director_readiness,
             director_propose,
+            crew_stop,
             measure_loudness,
             list_director_models,
             extract_thumbnail,

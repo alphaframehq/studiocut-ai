@@ -1216,6 +1216,8 @@ pub fn validate_scoped_edl(project: &Project, scoped: &Project, edl: &Edl) -> Re
 #[serde(rename_all = "camelCase")]
 pub struct Proposal {
     pub edl: Edl,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crew_receipt: Option<crate::crew_flow::TaskReceipt>,
     pub trace: Trace,
     /// Plain-text answer for `titles` mode; `None` for edit proposals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1531,7 +1533,7 @@ impl Director {
                 summary: "Titles & hooks".into(),
                 operations: vec![],
             };
-            return Ok(Proposal { edl, text: Some(text), plan: None, qa_dropped: vec![], diff: None, grade_suggestion: None, caption_preset: None, vision_frames: 0, vision_note: None, trace: Trace { request_id: uuid::Uuid::new_v4().to_string(), provider:config.provider, model:config.model, latency_ms:started.elapsed().as_millis(), context_bytes:context.bytes, usage:value.get("usage").or_else(|| value.get("usageMetadata")).cloned().unwrap_or_else(|| json!({"inputTokens":value.get("prompt_eval_count"),"outputTokens":value.get("eval_count")})), prompt_version:3, estimated_cost:None, request_body:redact_vision_body(&body), tool_calls:vec![] } });
+            return Ok(Proposal { edl, crew_receipt: None, text: Some(text), plan: None, qa_dropped: vec![], diff: None, grade_suggestion: None, caption_preset: None, vision_frames: 0, vision_note: None, trace: Trace { request_id: uuid::Uuid::new_v4().to_string(), provider:config.provider, model:config.model, latency_ms:started.elapsed().as_millis(), context_bytes:context.bytes, usage:value.get("usage").or_else(|| value.get("usageMetadata")).cloned().unwrap_or_else(|| json!({"inputTokens":value.get("prompt_eval_count"),"outputTokens":value.get("eval_count")})), prompt_version:3, estimated_cost:None, request_body:redact_vision_body(&body), tool_calls:vec![] } });
         }
         let (mut edl, plan) = parse_proposal_response(&text)?;
         // QA runs after parse, before compile, on the parsed EDL.
@@ -1561,7 +1563,7 @@ impl Director {
         } else {
             edl::compile(project, &edl)?;
         }
-        Ok(Proposal { edl, text: None, plan, qa_dropped, diff, grade_suggestion, caption_preset, vision_frames, vision_note, trace: Trace { request_id: uuid::Uuid::new_v4().to_string(), provider:config.provider, model:config.model, latency_ms:started.elapsed().as_millis(), context_bytes:context.bytes, usage:value.get("usage").or_else(|| value.get("usageMetadata")).cloned().unwrap_or_else(|| json!({"inputTokens":value.get("prompt_eval_count"),"outputTokens":value.get("eval_count")})), prompt_version:3, estimated_cost:None, request_body:redact_vision_body(&body), tool_calls:vec![] } })
+        Ok(Proposal { edl, crew_receipt: None, text: None, plan, qa_dropped, diff, grade_suggestion, caption_preset, vision_frames, vision_note, trace: Trace { request_id: uuid::Uuid::new_v4().to_string(), provider:config.provider, model:config.model, latency_ms:started.elapsed().as_millis(), context_bytes:context.bytes, usage:value.get("usage").or_else(|| value.get("usageMetadata")).cloned().unwrap_or_else(|| json!({"inputTokens":value.get("prompt_eval_count"),"outputTokens":value.get("eval_count")})), prompt_version:3, estimated_cost:None, request_body:redact_vision_body(&body), tool_calls:vec![] } })
     }
 }
 

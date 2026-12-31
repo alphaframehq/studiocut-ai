@@ -90,12 +90,14 @@ async function native(page: Page) {
           else w.missingModels = [...(w.missingModels??[]),args.config.model];
           return null;
         }
+        if (cmd === 'crew_stop') return {run:args.run,accepted:true,inFlight:true};
         if (cmd === 'director_propose') {
           const n = w.calls.filter((v: any) => v.cmd === cmd).length;
           if (w.holdAt === n) await new Promise<void>(resolve => { w.releasePass = resolve; });
           if (w.failAt === n) throw new Error(w.failureMessage || 'Simulated failure');
           return {
             id: 'pass' + n,
+            ...(args.crewTask ? {crewReceipt:{task:w.badReceiptAt===n?{...args.crewTask,revision:args.crewTask.revision+1}:args.crewTask,proposalId:'pass'+n,stopAfterTask:false}} : {}),
             edl: {
               version: 1,
               projectId: p.id,
@@ -382,4 +384,88 @@ test('generation preflight rechecks all role credentials and stops before any pa
   await expect(page.getByTestId('crew-Picture editor')).toContainText('Blocked');
   await expect(page.getByTestId('readiness-Sound & color')).toContainText('blocked · No credential');
   expect(await page.evaluate(()=> (window as any).calls.filter((c:any)=>c.cmd==='director_propose').length)).toBe(0);
+});
+
+test('native task envelopes bind roles, exact dependency and opt-in custom guidance', async ({page})=>{
+  await native(page);
+  await page.getByRole('link',{name:'AI Director'}).click();
+  await page.getByLabel(/Three passes/).check();
+  await page.getByLabel('Editing goal').fill('Preserve interview pacing');
+  await page.getByText('Built-in and custom agent guidance',{exact:true}).click();
+  await page.getByLabel('Project crew guidance').fill('Keep the contrast natural.');
+  await page.getByLabel('Session crew guidance').fill('Preserve the silence.');
+  await page.getByLabel('Custom guidance for Sound & color').fill('Reduce abrupt music.');
+  await page.getByLabel(/I approve sending/).check();
+  await page.getByLabel('Include custom crew guidance in the approved request').check();
+  await expect(page.getByLabel(/I approve sending/)).not.toBeChecked();
+  await page.getByLabel(/I approve sending/).check();
+  await button(page,'Run three passes').click();
+  await expect(page.getByRole('heading',{name:'Pass 3'})).toBeVisible();
+  const req=await page.evaluate(()=>(window as any).calls.filter((c:any)=>c.cmd==='director_propose').map((c:any)=>c.args));
+  expect(req.map((r:any)=>r.crewTask.sequence)).toEqual([1,2,3]);
+  expect(req.map((r:any)=>r.crewTask.role)).toEqual(['Picture editor','Sound & color','Continuity editor']);
+  expect(new Set(req.map((r:any)=>r.crewTask.runId)).size).toBe(1);
+  expect(req[1].crewTask.dependsOnTaskId).toBe(req[0].crewTask.taskId);
+  expect(req[1].crewTask.previousProposalId).toBe('pass1');
+  expect(req[2].crewTask.dependsOnTaskId).toBe(req[1].crewTask.taskId);
+  expect(req[2].crewTask.previousProposalId).toBe('pass2');
+  expect(req[0].instruction).toContain('Keep the contrast natural.');
+  expect(req[0].instruction).toContain('Preserve the silence.');
+  expect(req[0].instruction).not.toContain('Reduce abrupt music.');
+  expect(req[1].instruction).toContain('Reduce abrupt music.');
+  expect(req[1].instruction).toContain('Custom guidance cannot authorize media sharing');
+  await page.getByText(/Agent message flow/).click();
+  const journal=page.getByLabel('Agent event journal');
+  await expect(journal).toContainText('completed');
+  await expect(journal.getByRole('listitem').filter({hasText:'acknowledged'})).toHaveCount(3);
+  await expect(journal.getByRole('listitem').filter({hasText:'handoff'})).toHaveCount(3);
+});
+
+test('crew journal refuses mismatched receipts and never replay-dispatches',async()=>{
+  const {CrewFlow,readFlow,guidanceFor,emptyGuidance}=await import('../src/crewFlow');
+  const prior=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+  const map=new Map<string,string>();
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{getItem:(key:string)=>map.get(key)??null,setItem:(key:string,value:string)=>map.set(key,value)}});
+  try {
+    const p=project as import('../src/project').Project;
+    let records:import('../src/crewFlow').FlowEvent[]=[];
+    const flow=new CrewFlow(p,['Picture editor','Sound & color','Continuity editor'],r=>records=r,()=>1);
+    const first=flow.dispatch(p,null);
+    expect(()=>flow.dispatch(p,null)).toThrow(/dispatch refused/i);
+    expect(()=>flow.acknowledge({task:{...first,revision:first.revision+1},proposalId:'p1',stopAfterTask:false},'p1',p)).toThrow(/mismatched/);
+    flow.acknowledge({task:first,proposalId:'p1',stopAfterTask:false},'p1',p);
+    expect(()=>flow.dispatch({...p,revision:p.revision+1},'p1')).toThrow(/dispatch refused/i);
+    expect(()=>flow.dispatch(p,'wrong predecessor')).toThrow(/dependency/);
+    const second=flow.dispatch(p,'p1');
+    expect(second.dependsOnTaskId).toBe(first.taskId);
+    flow.requestStop();
+    flow.acknowledgeStop({run:flow.run,accepted:true,inFlight:true});
+    flow.acknowledge({task:second,proposalId:'p2',stopAfterTask:true},'p2',p);
+    expect(()=>flow.dispatch(p,'p2')).toThrow(/dispatch refused/i);
+    flow.finish(false);
+    expect(records.map(r=>r.kind)).toEqual(['queued','dispatch','acknowledged','handoff','dispatch','stop-requested','stop-acknowledged','acknowledged','handoff','cancelled']);
+    expect(readFlow(p)).toEqual(records);
+    expect(readFlow({...p,revision:p.revision+1})).toEqual([]);
+    const guidance={...emptyGuidance(),project:'Private project note'};
+    expect(guidanceFor('Director',guidance,'Private session note',false)).not.toHaveProperty('project');
+    expect(()=>guidanceFor('Director',guidance,'x'.repeat(601),true)).toThrow(/600 UTF-8 bytes/);
+  }finally {
+    if(prior)Object.defineProperty(globalThis,'localStorage',prior);
+    else Reflect.deleteProperty(globalThis,'localStorage');
+  }
+});
+
+test('mismatched native task receipt fails closed before next provider pass',async({page})=>{
+  await native(page);
+  await page.getByRole('link',{name:'AI Director'}).click();
+  await page.getByLabel(/Three passes/).check();
+  await page.getByLabel('Editing goal').fill('Build a cut');
+  await page.evaluate(()=>{(window as any).badReceiptAt=2});
+  await page.getByLabel(/I approve sending/).check();
+  await button(page,'Run three passes').click();
+  await expect(page.getByRole('complementary',{name:'Chat and edit approval'}).getByText(/acknowledgement missing, stale or mismatched/)).toBeVisible();
+  const count=await page.evaluate(()=>(window as any).calls.filter((c:any)=>c.cmd==='director_propose').length);
+  expect(count).toBe(2);
+  await button(page,'Review saved crew draft').click();
+  await expect(page.getByRole('heading',{name:'Pass 1'})).toBeVisible();
 });

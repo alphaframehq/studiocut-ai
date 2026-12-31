@@ -3,6 +3,7 @@ pub mod ai_gaps;
 pub mod analysis;
 pub mod api_connections;
 pub mod credentials;
+pub mod crew_flow;
 pub mod director;
 pub mod edl;
 pub mod face;

@@ -83,11 +83,13 @@ async function native(page: Page) {
         if (cmd === 'media_preview') return { thumbnail: null, peaks: [] };
         if (cmd === 'choose_export_path') return '/out.mov';
         if (cmd === 'gemini_live_token') return 'mock-session';
+        if (cmd === 'crew_stop') return {run:args.run,accepted:true,inFlight:true};
         if (cmd === 'director_propose') {
           const n = w.calls.filter((v: any) => v.cmd === cmd).length;
           if (w.failAt === n) throw new Error('Simulated failure');
           return {
             id: 'pass' + n,
+            ...(args.crewTask ? {crewReceipt:{task:args.crewTask,proposalId:'pass'+n,stopAfterTask:false}} : {}),
             edl: {
               version: 1,
               projectId: p.id,
