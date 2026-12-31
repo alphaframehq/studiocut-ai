@@ -12,6 +12,7 @@ pub mod license;
 pub mod mcp;
 pub mod media;
 pub mod progress_channel;
+pub mod project_file;
 pub mod proxy;
 pub mod render;
 pub mod scopes;
@@ -150,7 +151,7 @@ pub fn load_project(path: &Path) -> Result<Project, String> {
     Ok(project)
 }
 
-/// Sibling crash-recovery backup: `My Cut.studiocut` ->
+/// Legacy sibling recovery naming (not used for new native saves): `My Cut.studiocut` ->
 /// `My Cut.autosave.studiocut`. Same extension, so it stays a valid
 /// project file that `load_project` can read back.
 pub fn autosave_path(path: &Path) -> PathBuf {

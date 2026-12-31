@@ -23,10 +23,10 @@ export function SetupCheck() {
     ['whisper-cli', status.whisperCli, 'Needed for local transcription.', ''],
     ['Whisper model file', status.whisperModel, 'Set the GGML .bin path in Settings → Transcription.', ''],
   ];
-  const allOk = rows.every(([, ok]) => ok);
+  const allOk = status.ffmpeg && status.ffprobe;
   return <div className="setup-check" aria-label="First-run setup check">
     <h3>SETUP CHECK · {allOk ? 'READY' : 'ACTION NEEDED'}</h3>
-    <ul>{rows.map(([label, ok, hint, extra]) => <li key={label} className={ok ? '' : 'bad'}>{ok ? '✓' : '✗'} {label}{!ok && <small>{hint}{extra ? ` ${extra}.` : ''} See SETUP_BINARIES.md in the repo.</small>}</li>)}</ul>
+    <ul>{rows.map(([label, ok, hint, extra], i) => <li key={label} className={ok || i >= 2 ? '' : 'bad'}>{ok ? '✓' : i >= 2 ? '○' : '✗'} {label}{i >= 2 && ' (optional)'}{!ok && <small>{hint}{extra ? ` ${extra}.` : ''} See SETUP_BINARIES.md in the repo.</small>}</li>)}</ul>
     <p>{status.detail}</p>
   </div>;
 }

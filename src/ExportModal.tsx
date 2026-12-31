@@ -3,6 +3,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useProject } from './store';
 import { getEncoderPreference, getExportUseProxy, getStyleDna, setExportUseProxy } from './preferences';
 import { mixerGainsForProject } from './AudioMixer';
+import { renderPreflight } from './renderPreflight';
 import './finishing.css';
 type Job = {
   version: 1;
@@ -72,7 +73,8 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
   })();
   const faceTrackCount = Object.keys(exportFaceTracks).length;
   const [connectionError, setConnectionError] = useState('');
-  const hasClips = project?.tracks.some((t) => t.kind !== 'caption' && t.clips.length);
+  const preflight = project ? renderPreflight(project) : null;
+  const hasClips = !!preflight?.activeMediaClips;
   function matchCanvas() {
     if (!project) return;
     const { width, height, fps } = project.settings;
@@ -184,13 +186,18 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
         )}
         {!hasClips && (
           <p role="status" className="finish-warning">
-            Add a video, still image or audio clip to the timeline before exporting.
+            Add or enable a video, still image or audio clip before exporting. Muted and solo-excluded tracks do not count.
           </p>
         )}
+        {preflight && <section aria-label="Render preflight">
+          <p>{preflight.activeMediaClips} / {preflight.limit} active media clips · {preflight.durationSeconds.toFixed(1)} seconds · {preflight.videoClips} picture + {preflight.audioClips} audio entries.</p>
+          {preflight.error && <p className="finish-warning" role="alert">{preflight.error}</p>}
+          {preflight.warning && <p className="finish-warning">{preflight.warning}</p>}
+        </section>}
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!project || !isTauri() || !hasClips || pending || active(job)) return;
+            if (!project || !isTauri() || !hasClips || preflight?.error || pending || active(job)) return;
             if (!output.toLowerCase().endsWith('.' + container)) {
               setError('Choose a file ending in .' + container);
               return;
@@ -390,7 +397,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
               <button
                 className="button primary"
                 type="submit"
-                disabled={!isTauri() || !hasClips || !output.trim()}
+                disabled={!isTauri() || !hasClips || !!preflight?.error || !output.trim()}
               >
                 Start export
               </button>

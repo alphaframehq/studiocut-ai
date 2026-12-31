@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Mutex;
-use studiocut_ai::{create_project as create, load_project, save_project as save, Project};
+use studiocut_ai::{create_project as create, project_file::ProjectFile, Project};
 use tauri::State;
 use tauri_plugin_dialog::DialogExt;
 
@@ -11,7 +11,7 @@ struct Workspace(
     Mutex<studiocut_ai::timeline::History>,
     // Remembered project file: set by open/save so autosave can write
     // without opening a dialog. `None` until the project is saved once.
-    Mutex<Option<std::path::PathBuf>>,
+    Mutex<Option<ProjectFile>>,
 );
 
 #[derive(serde::Serialize)]
@@ -903,7 +903,7 @@ async fn open_project(
     state: State<'_, Workspace>,
 ) -> Result<Option<OpenResult>, String> {
     let opened = tauri::async_runtime::spawn_blocking(
-        move || -> Result<Option<(Project, std::path::PathBuf)>, String> {
+        move || -> Result<Option<(Project, ProjectFile)>, String> {
             let Some(selected) = app
                 .dialog()
                 .file()
@@ -913,19 +913,17 @@ async fn open_project(
                 return Ok(None);
             };
             let path = selected.into_path().map_err(|e| e.to_string())?;
-            load_project(&path).map(|p| Some((p, path)))
+            ProjectFile::open(&path).map(Some)
         },
     )
     .await
     .map_err(|e| e.to_string())??;
-    if let Some((project, path)) = opened {
+    if let Some((project, file)) = opened {
+        let path = file.path.to_string_lossy().into_owned();
         *state.0.lock().map_err(|e| e.to_string())? = Some(project.clone());
         *state.1.lock().map_err(|e| e.to_string())? = Default::default();
-        *state.2.lock().map_err(|e| e.to_string())? = Some(path.clone());
-        return Ok(Some(OpenResult {
-            project,
-            path: path.to_string_lossy().into_owned(),
-        }));
+        *state.2.lock().map_err(|e| e.to_string())? = Some(file);
+        return Ok(Some(OpenResult { project, path }));
     }
     Ok(None)
 }
@@ -933,16 +931,22 @@ async fn open_project(
 #[tauri::command]
 async fn open_project_path(state: State<'_, Workspace>, path: String) -> Result<Project, String> {
     let path = std::path::PathBuf::from(path);
-    let project = {
-        let load_path = path.clone();
-        tauri::async_runtime::spawn_blocking(move || load_project(&load_path))
-            .await
-            .map_err(|e| e.to_string())??
-    };
+    let (project, file) = tauri::async_runtime::spawn_blocking(move || ProjectFile::open(&path))
+        .await
+        .map_err(|e| e.to_string())??;
     *state.0.lock().map_err(|e| e.to_string())? = Some(project.clone());
     *state.1.lock().map_err(|e| e.to_string())? = Default::default();
-    *state.2.lock().map_err(|e| e.to_string())? = Some(path);
+    *state.2.lock().map_err(|e| e.to_string())? = Some(file);
     Ok(project)
+}
+
+fn recovery_root(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    use tauri::Manager;
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("project-recovery"))
 }
 
 #[tauri::command]
@@ -956,111 +960,127 @@ async fn save_project(
         .map_err(|e| e.to_string())?
         .clone()
         .ok_or("No project is open")?;
-    let saved = tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
-        let Some(selected) = app
-            .dialog()
-            .file()
-            .add_filter("StudioCut project", &["studiocut"])
-            .set_file_name("Untitled.studiocut")
-            .blocking_save_file()
-        else {
-            return Ok(None);
-        };
-        let path = selected.into_path().map_err(|e| e.to_string())?;
-        save(&project, &path)?;
-        Ok(Some(path.to_string_lossy().into_owned()))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    if let Some(ref path) = saved {
-        // Remember the file for autosave; a successful manual save makes
-        // any crash-recovery backup obsolete.
-        *state.2.lock().map_err(|e| e.to_string())? = Some(std::path::PathBuf::from(path));
-        let _ = std::fs::remove_file(studiocut_ai::autosave_path(std::path::Path::new(path)));
-    }
-    Ok(saved)
-}
-
-/// Silent save to the remembered path. Returns `None` when the project has
-/// never been saved (frontend falls back to the dialog save). Writes the
-/// crash-recovery backup first, then the real file.
-#[tauri::command]
-async fn save_project_silent(state: State<'_, Workspace>) -> Result<Option<String>, String> {
-    let (project, path) = {
-        let project = state
-            .0
-            .lock()
-            .map_err(|e| e.to_string())?
-            .clone()
-            .ok_or("No project is open")?;
-        let path = state.2.lock().map_err(|e| e.to_string())?.clone();
-        (project, path)
-    };
-    let Some(path) = path else {
-        return Ok(None);
-    };
-    let saved = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        let backup = studiocut_ai::autosave_path(&path);
-        let _ = save(&project, &backup);
-        save(&project, &path)?;
-        let _ = std::fs::remove_file(&backup);
-        Ok(path.to_string_lossy().into_owned())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    Ok(Some(saved))
-}
-
-#[tauri::command]
-fn check_recovery(path: String) -> Result<Option<RecoveryInfo>, String> {
-    let path = std::path::PathBuf::from(path);
-    let backup = studiocut_ai::autosave_path(&path);
-    let (Ok(backup_meta), Ok(project_meta)) =
-        (std::fs::metadata(&backup), std::fs::metadata(&path))
-    else {
-        return Ok(None);
-    };
-    let (Ok(backup_mtime), Ok(project_mtime)) = (backup_meta.modified(), project_meta.modified())
-    else {
-        return Ok(None);
-    };
-    let to_ms = |t: std::time::SystemTime| {
-        t.duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-    };
-    if to_ms(backup_mtime) > to_ms(project_mtime) {
-        Ok(Some(RecoveryInfo {
-            backup_path: backup.to_string_lossy().into_owned(),
-            backup_modified_ms: to_ms(backup_mtime),
-            project_modified_ms: to_ms(project_mtime),
-        }))
+    let saved =
+        tauri::async_runtime::spawn_blocking(move || -> Result<Option<ProjectFile>, String> {
+            let Some(selected) = app
+                .dialog()
+                .file()
+                .add_filter("StudioCut project", &["studiocut"])
+                .set_file_name("Untitled.studiocut")
+                .blocking_save_file()
+            else {
+                return Ok(None);
+            };
+            let path = selected.into_path().map_err(|e| e.to_string())?;
+            Ok(Some(ProjectFile::save_new(&project, &path)?))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    if let Some(file) = saved {
+        let path = file.path.to_string_lossy().into_owned();
+        *state.2.lock().map_err(|e| e.to_string())? = Some(file);
+        Ok(Some(path))
     } else {
         Ok(None)
     }
 }
 
+/// Save exactly the captured snapshot; app-owned backup precedes replacement.
+/// A stale disk baseline never silently overwrites another writer's edits.
 #[tauri::command]
-async fn recover_project(state: State<'_, Workspace>, path: String) -> Result<Project, String> {
-    let path = std::path::PathBuf::from(path);
-    let backup = studiocut_ai::autosave_path(&path);
-    let project = tauri::async_runtime::spawn_blocking(move || load_project(&backup))
-        .await
-        .map_err(|e| e.to_string())??;
+async fn save_project_silent(
+    app: tauri::AppHandle,
+    state: State<'_, Workspace>,
+) -> Result<Option<String>, String> {
+    let project = state
+        .0
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or("No project is open")?;
+    let Some(mut file) = state.2.lock().map_err(|e| e.to_string())?.clone() else {
+        return Ok(None);
+    };
+    let root = recovery_root(&app)?;
+    let (file, result) = tauri::async_runtime::spawn_blocking(move || {
+        let result = file.save(&root, &project);
+        (file, result)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let path = file.path.to_string_lossy().into_owned();
+    *state.2.lock().map_err(|e| e.to_string())? = Some(file);
+    result?;
+    Ok(Some(path))
+}
+
+fn active_project_file(state: &State<Workspace>, path: &str) -> Result<ProjectFile, String> {
+    let file = state
+        .2
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or("No saved project")?;
+    let requested = std::path::Path::new(path);
+    if requested != file.path && requested.canonicalize().ok().as_ref() != Some(&file.path) {
+        return Err("Project changed; reopen to inspect recovery.".into());
+    }
+    Ok(file)
+}
+
+#[tauri::command]
+fn check_recovery(
+    app: tauri::AppHandle,
+    state: State<Workspace>,
+    path: String,
+) -> Result<Option<RecoveryInfo>, String> {
+    let file = active_project_file(&state, &path)?;
+    let Some(backup) = file.pending_recovery(&recovery_root(&app)?)? else {
+        return Ok(None);
+    };
+    let modified_ms = |p: &std::path::Path| -> u64 {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64)
+    };
+    Ok(Some(RecoveryInfo {
+        backup_path: backup.to_string_lossy().into_owned(),
+        backup_modified_ms: modified_ms(&backup),
+        project_modified_ms: modified_ms(&file.path),
+    }))
+}
+
+#[tauri::command]
+async fn recover_project(
+    app: tauri::AppHandle,
+    state: State<'_, Workspace>,
+    path: String,
+) -> Result<Project, String> {
+    let mut file = active_project_file(&state, &path)?;
+    let root = recovery_root(&app)?;
+    let (project, file) = tauri::async_runtime::spawn_blocking(move || {
+        let project = file.recover(&root)?;
+        Ok::<_, String>((project, file))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     *state.0.lock().map_err(|e| e.to_string())? = Some(project.clone());
     *state.1.lock().map_err(|e| e.to_string())? = Default::default();
-    // Remember the ORIGINAL path: the next save overwrites it, and the
-    // backup is deleted then.
-    *state.2.lock().map_err(|e| e.to_string())? = Some(path);
+    *state.2.lock().map_err(|e| e.to_string())? = Some(file);
     Ok(project)
 }
 
 #[tauri::command]
-fn discard_recovery(path: String) -> Result<(), String> {
-    let backup = studiocut_ai::autosave_path(std::path::Path::new(&path));
-    if backup.exists() {
-        std::fs::remove_file(&backup).map_err(|e| e.to_string())?;
-    }
+fn discard_recovery(
+    app: tauri::AppHandle,
+    state: State<Workspace>,
+    path: String,
+) -> Result<(), String> {
+    let mut file = active_project_file(&state, &path)?;
+    file.discard_recovery(&recovery_root(&app)?)?;
+    *state.2.lock().map_err(|e| e.to_string())? = Some(file);
     Ok(())
 }
 
@@ -1151,17 +1171,16 @@ async fn setup_status(binary: String, model: String) -> Result<SetupStatus, Stri
         if !ffprobe.ok {
             missing.push("FFprobe");
         }
-        if !whisper_cli {
-            missing.push("whisper-cli");
-        }
-        if !whisper_model {
-            missing.push("whisper model file");
-        }
         let mut detail = if missing.is_empty() {
-            "All tools found.".to_string()
+            "Core editing tools ready.".to_string()
         } else {
             format!("Missing: {}.", missing.join(", "))
         };
+        if !whisper_cli || !whisper_model {
+            detail.push_str(
+                " Optional local transcription is not configured. You can edit without Whisper.",
+            );
+        }
         if !ffmpeg.ok {
             detail.push_str(&format!(
                 " FFmpeg resolved to {} ({}).",

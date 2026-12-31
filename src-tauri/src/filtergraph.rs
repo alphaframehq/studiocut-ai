@@ -435,6 +435,8 @@ pub fn compile_with_media_root(
             let time = format!("(t*{}+{})", number(fps * f.speed), clip.source_in);
             if track.kind == "video" {
                 let stream = asset.video_stream.ok_or("Video stream missing")?;
+                // A generated proxy explicitly maps video first, audio second.
+                let stream = if used_proxy { 0 } else { stream };
                 // `cover` fills the canvas and crops the overflow. With
                 // a face track for this clip, the crop window follows
                 // the tracked face over time; otherwise it stays
@@ -552,6 +554,7 @@ pub fn compile_with_media_root(
                 layer += 1;
             } else {
                 let stream = asset.audio_stream.ok_or("Audio stream missing")?;
+                let stream = if used_proxy { 1 } else { stream };
                 let mut chain = format!("[{input}:{stream}]atrim=start={}:duration={},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo",number(clip.source_in as f64/fps),number(length*f.speed));
                 let mut speed = f.speed;
                 while speed > 2.0 {
@@ -919,7 +922,8 @@ mod tests {
     #[test]
     fn proxy_export_uses_a_ready_proxy_and_counts_it() {
         let root = tempfile::tempdir().unwrap();
-        let (project, asset_id) = video_project(root.path());
+        let (mut project, asset_id) = video_project(root.path());
+        project.assets[0].video_stream = Some(3);
         let asset = project
             .assets
             .iter()
@@ -953,6 +957,7 @@ mod tests {
         let compiled = compile_with_media_root(&project, &config, Some(root.path())).unwrap();
         assert_eq!(compiled.proxy_clips, 1);
         assert_eq!(compiled.total_clips, 1);
+        assert!(compiled.graph.contains("[0:0]trim="));
         assert_eq!(
             compiled.inputs,
             vec![
@@ -968,6 +973,7 @@ mod tests {
         let compiled = compile_with_media_root(&project, &config, Some(root.path())).unwrap();
         assert_eq!(compiled.proxy_clips, 0);
         assert_eq!(compiled.total_clips, 1);
+        assert!(compiled.graph.contains("[0:3]trim="));
     }
     #[test]
     fn face_track_cover_crop_follows_the_track() {

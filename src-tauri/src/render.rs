@@ -460,6 +460,11 @@ impl ExportManager {
         }
         self.update(id, |s| s.state = "validating".into());
         validate_output(&temporary, settings, compiled.duration, cancel)?;
+        // Report actual delivered audio, not the selected source clip. This is
+        // advisory QC: a missing loudnorm filter or time budget must not lose
+        // a successfully verified render. Cancellation still prevents publish.
+        let qc = measure_master_audio(&temporary, cancel)
+            .unwrap_or_else(|_| " Audio QC unavailable (measurement failed or timed out).".into());
         // sync_all is FlushFileBuffers on Windows, which needs a handle
         // opened with write access; a read-only handle fails there with
         // "Access is denied" (os error 5).
@@ -480,6 +485,7 @@ impl ExportManager {
             .map_err(|e| format!("Cannot atomically publish output (never overwrites): {e}"))?;
         drop(directory);
         job.snapshot.state = "completed".into();
+        job.snapshot.disclosure.push_str(&qc);
         job.snapshot.progress = 1.0;
         job.snapshot.sequence += 1;
         job.snapshot.timestamp = now();
@@ -500,10 +506,20 @@ fn bounded_drain(mut reader: impl Read, limit: usize) -> Vec<u8> {
     result
 }
 pub fn bounded_command(
+    command: Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    bounded_command_capture(command, cancel, timeout, limit, false)
+}
+
+fn bounded_command_capture(
     mut command: Command,
     cancel: &AtomicBool,
     timeout: Duration,
     limit: usize,
+    capture_stderr: bool,
 ) -> Result<Vec<u8>, String> {
     // Console sidecars spawned from the GUI app run without a console
     // window and with a null stdin, matching media::run (see main.rs
@@ -522,7 +538,9 @@ pub fn bounded_command(
     let stdout = child.stdout.take().ok_or("Missing stdout")?;
     let stderr = child.stderr.take().ok_or("Missing stderr")?;
     let out = thread::spawn(move || bounded_drain(stdout, limit + 1));
-    let err = thread::spawn(move || bounded_drain(stderr, 32768));
+    let err = thread::spawn(move || {
+        bounded_drain(stderr, if capture_stderr { limit + 1 } else { 32768 })
+    });
     let start = Instant::now();
     let status = loop {
         if cancel.load(Ordering::SeqCst) || start.elapsed() > timeout {
@@ -549,11 +567,54 @@ pub fn bounded_command(
     if !status.success() {
         return Err(String::from_utf8_lossy(&errors).into_owned());
     }
-    if bytes.len() > limit {
+    let result = if capture_stderr { errors } else { bytes };
+    if result.len() > limit {
         return Err("Process output exceeded limit".into());
     }
-    Ok(bytes)
+    Ok(result)
 }
+/// Measure integrated loudness and maximum true peak of the encoded master.
+fn measure_master_audio(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
+    let mut command = Command::new(ffmpeg_path());
+    command
+        .args(["-hide_banner", "-nostdin", "-nostats", "-v", "info", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-af",
+            "loudnorm=print_format=json",
+            "-f",
+            "null",
+            "-",
+        ]);
+    let bytes = bounded_command_capture(command, cancel, Duration::from_secs(60), 65_536, true)?;
+    parse_master_loudness(&String::from_utf8_lossy(&bytes))
+}
+
+fn parse_master_loudness(report: &str) -> Result<String, String> {
+    let start = report.rfind('{').ok_or("Missing audio QC JSON")?;
+    let end = report[start..]
+        .find('}')
+        .ok_or("Incomplete audio QC JSON")?
+        + start;
+    let summary: serde_json::Value =
+        serde_json::from_str(&report[start..=end]).map_err(|e| e.to_string())?;
+    let parse = |key: &str| -> Result<String, String> {
+        let value = summary[key].as_str().ok_or("Missing audio QC value")?;
+        if value == "-inf" {
+            return Ok("−∞".into());
+        }
+        let value: f64 = value.parse().map_err(|_| "Invalid audio QC value")?;
+        if !value.is_finite() {
+            return Err("Invalid audio QC value".into());
+        }
+        Ok(format!("{value:.1}"))
+    };
+    Ok(format!(" Audio QC (encoded stereo): {} LUFS integrated, {} dBTP true peak. Measurement only, not delivery certification.", parse("input_i")?, parse("input_tp")?))
+}
+
 pub fn parse_progress(line: &str, duration: f64) -> Option<f64> {
     let value = line
         .trim()
@@ -636,6 +697,22 @@ pub fn validate_output(
 mod qualification_tests {
     use super::*;
 
+    #[test]
+    fn master_loudness_parses_input_not_normalized_output() {
+        let report = r#"header
+        {"input_i":"-18.12","input_tp":"-1.02","output_i":"-24.00","output_tp":"-2.00"}
+        trailer"#;
+        let result = parse_master_loudness(report).unwrap();
+        assert!(result.contains("-18.1 LUFS"));
+        assert!(result.contains("-1.0 dBTP"));
+        assert!(!result.contains("-24.0"));
+        assert!(parse_master_loudness(r#"{"input_i":"NaN","input_tp":"-1.0"}"#).is_err());
+        assert!(
+            parse_master_loudness(r#"{"input_i":"-inf","input_tp":"-inf"}"#)
+                .unwrap()
+                .contains("−∞")
+        );
+    }
     #[test]
     fn ffmpeg_major_version_parses_release_and_master_banners() {
         assert_eq!(

@@ -1,0 +1,8 @@
+.picture-composition { position: relative; isolation: isolate; flex: none; overflow: hidden; background: #000; container-type: inline-size; display: grid; place-items: center; }
+.picture-layer { position: absolute; inset: 0; isolation: isolate; }
+.picture-layer .picture-transform, .picture-layer .picture-crop, .picture-layer .picture-zoom { position: absolute; inset: 0; }
+.picture-layer .picture-transform { transform-origin: center; }
+.picture-layer .picture-crop { overflow: hidden; background: #000; }
+.picture-layer .picture-zoom { background: #000; }
+.picture-layer .picture-status, .picture-layer-notice { position: absolute; inset: auto 8px 8px; background: #191919dd; color: white; padding: 4px 8px; font-size: 11px; text-align: center; margin: 0; pointer-events: none; }
+.picture-composition .caption-overlay { z-index: 100; }

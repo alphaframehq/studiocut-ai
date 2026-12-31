@@ -228,6 +228,14 @@ fn real_export_progress_reconnect_cancellation_and_atomic_publication() {
     let final_state = wait(&manager, id);
     assert_eq!(final_state.state, "completed", "{final_state:?}");
     assert_eq!(final_state.progress, 1.0);
+    assert!(
+        final_state.disclosure.contains("LUFS integrated"),
+        "{final_state:?}"
+    );
+    assert!(
+        final_state.disclosure.contains("dBTP true peak"),
+        "{final_state:?}"
+    );
     assert!(client.join().unwrap() >= initial.sequence);
     let replay = reader2
         .status(Some(id), Some(before.sequence))

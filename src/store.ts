@@ -324,9 +324,7 @@ export const useProject = create<State>((set, get) => ({
         });
         if (openedPath) {
           addRecentProject(openedPath, project.name);
-          const found = await invoke<RecoveryInfo | null>('check_recovery', { path: openedPath }).catch(
-            () => null,
-          );
+          const found = await invoke<RecoveryInfo | null>('check_recovery', { path: openedPath });
           if (found) set({ recovery: found });
         }
       }
@@ -355,7 +353,7 @@ export const useProject = create<State>((set, get) => ({
         message: 'Project reopened.',
       });
       addRecentProject(path, project.name);
-      const found = await invoke<RecoveryInfo | null>('check_recovery', { path }).catch(() => null);
+      const found = await invoke<RecoveryInfo | null>('check_recovery', { path });
       if (found) set({ recovery: found });
     } catch (e) {
       set({ error: String(e) });
@@ -402,7 +400,7 @@ export const useProject = create<State>((set, get) => ({
     }
   },
   autosave: async () => {
-    const { project, saved, busy, autosaving, projectPath, recovery } = get();
+    const { project, saved, busy, autosaving, projectPath, recovery, session } = get();
     if (!native || !project || !projectPath || saved || busy || autosaving || recovery) return;
     set({ autosaving: true });
     try {
@@ -414,8 +412,8 @@ export const useProject = create<State>((set, get) => ({
         set({ saved: true, autosaveFailed: false, message: 'Autosaved.' });
       }
     } catch (e) {
-      if (get().project === project)
-        set({ autosaveFailed: true, error: `Autosave failed. Save manually or use Save as. ${String(e)}` });
+      if (get().session === session && get().projectPath === projectPath)
+        set({ autosaveFailed: true, error: `Autosave failed. Your edits are still open. Save manually or use Save as. ${String(e)}` });
     } finally {
       set({ autosaving: false });
     }
@@ -436,7 +434,7 @@ export const useProject = create<State>((set, get) => ({
         history: emptyHistory(),
         frame: 0,
         selected: null,
-        message: 'Recovered the autosave backup. Save to keep it.',
+        message: 'Recovered the autosave backup. Save to keep it; if the disk version changed, use Save as to preserve both.',
       });
     } catch (e) {
       set({ error: String(e) });

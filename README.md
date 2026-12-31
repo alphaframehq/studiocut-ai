@@ -15,7 +15,7 @@ Review the consent controls before using a cloud service.
 
 ## Studio workflow
 
-1. Choose a project canvas or open a local `.studiocut` file. Save once on desktop to enable autosave. Returning to Projects keeps your editing session open.
+1. Choose a project canvas or open a local `.studiocut` file. Save once on desktop to enable autosave. Save as always requires a new filename. If the saved file has changed outside the current session, StudioCut refuses to overwrite it: use Save as to preserve both versions. Returning to Projects keeps your editing session open.
 2. Import footage. Append clips in order or place a clip at the playhead. Use the timeline to trim and split. J and L cuts unlink the audio pair and require spare source audio and free timeline space.
 3. In **AI Director**, draft a local assembly or select an original-speed shot and use **Analyse shot**. The latter uses local scene, pause and loudness measurements. Review pause cuts carefully because ripple edits affect every track.
 4. Pin up to six timeline clips and enter continuity notes under **Project memory**. Pinning stores clip identifiers locally. To share a middle frame from each pinned shot, enable vision and select **Only pinned shots**. Missing references are skipped. This device keeps up to eight project decision records and derives preferences from repeated votes. Project context is opt-in. Clear it in the same panel. Existing global style feedback and conversation history are separate.
@@ -169,7 +169,7 @@ Desktop operations use Tauri commands. The UI prepares and checks drafts, and Ru
 | Piece | Why | Install |
 |---|---|---|
 | Node.js 24 (CI) / recent LTS + npm | Frontend development and build | Node.js installer or package manager |
-| Rust 1.90 | Tauri backend | rustup |
+| Rust 1.91 | Tauri backend | rustup |
 | `ffmpeg` + `ffprobe` v6+, with libass + libx264 | Import, preview audio, export | See [`SETUP_BINARIES.md`](SETUP_BINARIES.md) |
 | `whisper-cli` + GGML `.bin` model (optional) | Local transcription | See [`SETUP_BINARIES.md`](SETUP_BINARIES.md) |
 
@@ -312,7 +312,7 @@ STYLE_GUIDE.md     UI style guide
 - Preview approximates color, speed and audio. FFmpeg applies the full export graph. The preview uses Web Audio playback rate, so pitch can differ from the exported audio.
 
 - One export job at a time; max 128 clips per render.
-- Autosave starts after a desktop project has a saved path. Browser edits require manual downloads.
+- Autosave starts after a desktop project has a saved path. Recovery snapshots are kept in application data, not beside the original project. A legacy sibling autosave project can still be opened manually; it is never automatically removed. Browser edits require manual downloads.
 
 - Video scopes are approximations of the full-resolution frame (see
   [Features](#features)).

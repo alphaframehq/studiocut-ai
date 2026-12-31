@@ -155,3 +155,6 @@ SHA-256 values, input/output specification, training-data provenance
 the official `.tflite`. If Analysis §07 reports face tracking as
 unavailable, the bundled model failed to load; the capability message
 states the reason.
+
+### CI sidecar provenance
+Windows CI and Windows/Linux release workflows pin the same immutable-by-name upstream autobuild tag and SHA-256 digests. Refresh the tag and digests together from the upstream release metadata if it is removed or deliberately upgraded; do not fall back to a mutable latest URL.

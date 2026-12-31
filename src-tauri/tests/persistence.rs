@@ -74,3 +74,63 @@ fn autosave_backup_round_trips_as_a_valid_project() {
     assert_eq!(load_project(&backup).unwrap(), project);
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
 }
+
+#[test]
+fn native_recovery_never_writes_or_removes_legacy_sibling() {
+    use studiocut_ai::project_file::ProjectFile;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("owned-recovery");
+    let path = dir.path().join("edit.studiocut");
+    let sibling = dir.path().join("edit.autosave.studiocut");
+    let unrelated = create_project("Other project".into(), 1920, 1080, 30).unwrap();
+    save_project(&unrelated, &sibling).unwrap();
+
+    let mut draft = create_project("Draft".into(), 1920, 1080, 30).unwrap();
+    let mut file = ProjectFile::save_new(&draft, &path).unwrap();
+    draft.name = "Updated".into();
+    file.save(&root, &draft).unwrap();
+    assert_eq!(load_project(&path).unwrap(), draft);
+    assert_eq!(load_project(&sibling).unwrap(), unrelated);
+    assert!(file.pending_recovery(&root).unwrap().is_none());
+}
+
+#[test]
+fn stale_native_session_cannot_overwrite_other_project_edits() {
+    use studiocut_ai::project_file::ProjectFile;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("owned-recovery");
+    let path = dir.path().join("edit.studiocut");
+    let base = create_project("Draft".into(), 1920, 1080, 30).unwrap();
+    let mut first = ProjectFile::save_new(&base, &path).unwrap();
+    let (mut second_project, mut second) = ProjectFile::open(&path).unwrap();
+    let mut new = base.clone();
+    new.name = "First writer".into();
+    first.save(&root, &new).unwrap();
+    second_project.name = "Second writer".into();
+    assert!(second
+        .save(&root, &second_project)
+        .unwrap_err()
+        .contains("outside"));
+    assert_eq!(load_project(&path).unwrap(), new);
+    assert!(ProjectFile::save_new(&second_project, &path).is_err());
+    assert_eq!(load_project(&path).unwrap(), new);
+    let copy = dir.path().join("copy.studiocut");
+    ProjectFile::save_new(&second_project, &copy).unwrap();
+    assert_eq!(load_project(&copy).unwrap(), second_project);
+}
+
+#[test]
+fn failed_recovery_write_preserves_original() {
+    use studiocut_ai::project_file::ProjectFile;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("not-a-directory");
+    fs::write(&root, b"untouched").unwrap();
+    let path = dir.path().join("edit.studiocut");
+    let base = create_project("Draft".into(), 1920, 1080, 30).unwrap();
+    let mut file = ProjectFile::save_new(&base, &path).unwrap();
+    let mut draft = base.clone();
+    draft.name = "Updated".into();
+    assert!(file.save(&root, &draft).is_err());
+    assert_eq!(load_project(&path).unwrap(), base);
+    assert_eq!(fs::read(root).unwrap(), b"untouched");
+}
