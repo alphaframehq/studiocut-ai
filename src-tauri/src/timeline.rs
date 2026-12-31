@@ -110,10 +110,9 @@ pub fn validate(project: &Project) -> Result<(), String> {
                 || (clip.start as u64) < end
                 || clip_end > maximum
                 || source_end > maximum
-                || (asset.kind != "image"
-                    && source_end
-                        > (asset.duration.unwrap_or(0.0) * project.settings.fps as f64).floor()
-                            as u64)
+                || source_end > u64::from(asset.source_frame_limit(project.settings.fps))
+                || (asset.kind == "scene3d"
+                    && (track.kind != "video" || clip.link_id.is_some() || speed != 1.0))
                 || (track.kind == "audio" && asset.audio_stream.is_none())
                 || (track.kind == "video"
                     && (asset.video_stream.is_none() || asset.kind == "audio"))
@@ -125,14 +124,7 @@ pub fn validate(project: &Project) -> Result<(), String> {
                 if project.schema_version < 5 {
                     return Err("Effects require project v5".into());
                 }
-                effects.validate(
-                    &track.kind,
-                    if asset.kind == "image" {
-                        maximum as u32
-                    } else {
-                        (asset.duration.unwrap_or(0.0) * project.settings.fps as f64).floor() as u32
-                    },
-                )?;
+                effects.validate(&track.kind, asset.source_frame_limit(project.settings.fps))?;
             }
             match (&clip.caption, track.kind.as_str()) {
                 (Some(c), "caption") if project.schema_version >= 4 => {
@@ -199,12 +191,15 @@ pub fn replace_tracks(
         return Err("Project changed; retry the edit".into());
     }
     let mut next = project.clone();
-    next.schema_version = if project.schema_version >= 6
+    next.schema_version = if project.schema_version >= 7 {
+        7
+    } else if project.schema_version >= 6
         || tracks.iter().any(|t| {
             t.clips
                 .iter()
                 .any(|c| c.effects.as_ref().is_some_and(|e| e.finishing.is_some()))
-        }) {
+        })
+    {
         6
     } else if project.schema_version >= 5
         || tracks
@@ -234,13 +229,25 @@ pub fn replace_tracks(
 struct HistorySnapshot {
     tracks: Vec<Track>,
     render_settings: crate::render_settings::RenderSettings,
+    /// Only scene-changing transactions capture embedded sources. Ordinary
+    /// timeline undo never rolls back unrelated media imports or renames.
+    scene_assets: Option<Vec<(usize, crate::media::Asset)>>,
 }
 
 impl HistorySnapshot {
-    fn capture(project: &Project) -> Self {
+    fn capture(project: &Project, scenes: bool) -> Self {
         Self {
             tracks: project.tracks.clone(),
             render_settings: project.render_settings.clone(),
+            scene_assets: scenes.then(|| {
+                project
+                    .assets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.kind == "scene3d")
+                    .map(|(index, a)| (index, a.clone()))
+                    .collect()
+            }),
         }
     }
 }
@@ -271,7 +278,10 @@ impl History {
         Ok(next)
     }
     fn remember(&mut self, project: &Project) {
-        self.past.push(HistorySnapshot::capture(project));
+        self.remember_with_scenes(project, false);
+    }
+    fn remember_with_scenes(&mut self, project: &Project, scenes: bool) {
+        self.past.push(HistorySnapshot::capture(project, scenes));
         if self.past.len() > HISTORY_LIMIT {
             self.past.remove(0);
         }
@@ -302,6 +312,70 @@ impl History {
         self.remember(project);
         Ok(next)
     }
+    /// Commit a validated asset/track transaction, retaining the same native
+    /// undo stack as manual and approved timeline edits.
+    pub fn apply_scene_change(
+        &mut self,
+        project: &Project,
+        next: Project,
+    ) -> Result<Project, String> {
+        if next.id != project.id
+            || next.revision != project.revision.checked_add(1).ok_or("Revision overflow")?
+            || next.settings != project.settings
+            || next.name != project.name
+            || next.created_at != project.created_at
+            || next.markers != project.markers
+            || next.render_settings != project.render_settings
+            || project
+                .assets
+                .iter()
+                .filter(|a| a.kind != "scene3d")
+                .ne(next.assets.iter().filter(|a| a.kind != "scene3d"))
+        {
+            return Err("Scene transaction changed an unrelated project field or revision.".into());
+        }
+        for locked in project.tracks.iter().filter(|t| t.locked) {
+            if !next
+                .tracks
+                .iter()
+                .any(|t| t.id == locked.id && t.clips == locked.clips)
+            {
+                return Err("Unlock the track before changing its clips".into());
+            }
+            for clip in &locked.clips {
+                let before = project
+                    .assets
+                    .iter()
+                    .find(|a| a.id == clip.asset_id && a.kind == "scene3d");
+                if before.is_some_and(|a| {
+                    next.assets
+                        .iter()
+                        .find(|b| b.id == a.id)
+                        .is_none_or(|b| b.scene3d != a.scene3d)
+                }) {
+                    return Err(
+                        "Unlock all tracks using this Scene3D asset before editing it.".into(),
+                    );
+                }
+            }
+        }
+        next.validate()?;
+        if serde_json::to_vec_pretty(&next)
+            .map_err(|e| e.to_string())?
+            .len() as u64
+            > crate::MAX_PROJECT_BYTES
+        {
+            return Err("Project file exceeds 4 MiB".into());
+        }
+        let changed = project
+            .assets
+            .iter()
+            .filter(|a| a.kind == "scene3d")
+            .ne(next.assets.iter().filter(|a| a.kind == "scene3d"));
+        self.remember_with_scenes(project, changed);
+        Ok(next)
+    }
+
     pub fn travel(&mut self, project: &Project, undo: bool) -> Result<Project, String> {
         let (from, to) = if undo {
             (&mut self.past, &mut self.future)
@@ -310,10 +384,18 @@ impl History {
         };
         let snapshot = from.last().ok_or("No history available")?.clone();
         let mut base = project.clone();
+        let scene_change = snapshot.scene_assets.is_some();
+        if let Some(assets) = snapshot.scene_assets {
+            base.assets.retain(|a| a.kind != "scene3d");
+            for (index, asset) in assets {
+                base.assets.insert(index.min(base.assets.len()), asset);
+            }
+            base.schema_version = base.schema_version.max(7);
+        }
         base.render_settings = snapshot.render_settings;
         let next = replace_tracks(&base, snapshot.tracks, project.revision)?;
         from.pop();
-        to.push(HistorySnapshot::capture(project));
+        to.push(HistorySnapshot::capture(project, scene_change));
         if to.len() > HISTORY_LIMIT {
             to.remove(0);
         }

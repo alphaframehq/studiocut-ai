@@ -11,14 +11,17 @@ import { EffectPreview } from './EffectPreview';
 import { PROXY_TOGGLED_EVENT, isProxyPreferred } from './ProxyToggle';
 import { pictureLayers, transformAt } from './previewComposition';
 import { maskStyle } from './maskPreview';
+import { SceneCanvas } from './SceneCanvas';
 import './previewComposition.css';
 
-function PictureLayer({ asset, clip, trackName, frame, fps, playing, facePlan, attachmentVersion, proxyVersion }: {
+function PictureLayer({ asset, clip, trackName, frame, fps, playing, facePlan, attachmentVersion, proxyVersion, sceneWidth, sceneHeight }: {
   asset: Asset; clip: Clip; trackName: string; frame: number; fps: number; playing: boolean;
-  facePlan?: FaceTrack; attachmentVersion: number; proxyVersion: number;
+  facePlan?: FaceTrack; attachmentVersion: number; proxyVersion: number; sceneWidth:number; sceneHeight:number;
 }) {
   const video = useRef<HTMLVideoElement>(null);
   const image = useRef<HTMLImageElement>(null);
+  const sceneCanvas=useRef<HTMLCanvasElement>(null);
+  const sceneAsset=asset.kind==='scene3d';
   const [source, setSource] = useState<{ url: string; proxy: boolean } | null>(null);
   const [sourceError, setSourceError] = useState('');
   const [fallback, setFallback] = useState(false);
@@ -26,6 +29,7 @@ function PictureLayer({ asset, clip, trackName, frame, fps, playing, facePlan, a
   useEffect(() => {
     let cancelled = false;
     setSource(null); setSourceError(''); setFallback(false); setProxyFailed(false);
+    if(sceneAsset)return;
     const load = async () => {
       if (native && isProxyPreferred(asset.id)) {
         try {
@@ -43,7 +47,7 @@ function PictureLayer({ asset, clip, trackName, frame, fps, playing, facePlan, a
     return () => { cancelled = true; };
   }, [asset, attachmentVersion, proxyVersion]);
   useEffect(() => {
-    if (!proxyFailed) return;
+    if (sceneAsset||!proxyFailed) return;
     let cancelled = false;
     setFallback(true); setSource(null);
     void mediaUrl(asset).then(url => {
@@ -89,15 +93,15 @@ function PictureLayer({ asset, clip, trackName, frame, fps, playing, facePlan, a
     setSourceError('Source cannot be decoded by this WebView. Try a compatible H.264 proxy or relink the original media.');
     useProject.setState({ playing: false });
   }
-  return <div className="picture-layer" data-track={trackName} data-clip-id={clip.id} aria-label={`Picture layer: ${trackName} — ${asset.name}`}>
+  return <div className={`picture-layer${sceneAsset?' scene-picture-layer':''}`} data-track={trackName} data-clip-id={clip.id} aria-label={`Picture layer: ${trackName} — ${asset.name}`}>
     <div className="picture-transform" style={{ transform: `translate(${transform.x*100}%, ${transform.y*100}%) scale(${transform.scale})`, opacity: transform.opacity }}>
       <div className="picture-crop" style={maskStyle(finish?.mask)}>
         <div className="effect-stage picture-zoom" style={{ transform: `scale(${zoom.scale})`, transformOrigin: `${zoom.x*100}% ${zoom.y*100}%`, filter: grade || undefined }}>
-          {source?.url && (asset.kind === 'image'
+          {sceneAsset ? (asset.scene3d ? <SceneCanvas scene={asset.scene3d} frame={sourceFrame} width={sceneWidth} height={sceneHeight} canvasRef={sceneCanvas} label={`Live 3D layer ${asset.name}`} onFailure={()=>useProject.setState({playing:false})}/> : <p role="alert" className="picture-layer-notice">Scene data missing; cannot render this 3D layer.</p>) : source?.url && (asset.kind === 'image'
             ? <img key={source.url} ref={image} src={source.url} alt={asset.name} style={mediaStyle} onError={onMediaError} />
             : <video key={source.url} muted ref={video} src={source.url} playsInline preload="auto" style={mediaStyle} onError={onMediaError} />)}
-          {source?.url && !finish?.cube && clip.effects?.lut && <EffectPreview key={`${source.url}:${clip.effects.lut}`} source={asset.kind === 'image' ? image : video} image={asset.kind === 'image'} preset={clip.effects.lut} frame={frame} />}
-          {!source && !sourceError && <span className="picture-status">Loading {asset.name}…</span>}
+          {!sceneAsset&&source?.url && !finish?.cube && clip.effects?.lut && <EffectPreview key={`${source.url}:${clip.effects.lut}`} source={asset.kind === 'image' ? image : video} image={asset.kind === 'image'} preset={clip.effects.lut} frame={frame} />}
+          {!sceneAsset&&!source && !sourceError && <span className="picture-status">Loading {asset.name}…</span>}
           {source && !source.url && <span className="picture-status">No playable address returned for {asset.name}.</span>}
         </div>
       </div>
@@ -157,6 +161,8 @@ export function Preview() {
   const settings = project?.settings;
   const ratio = facePlan ? (facePlan.target === '9:16' ? 9/16 : 1) : settings ? settings.width / settings.height : 16/9;
   const width = Math.min(viewport.width, viewport.height * ratio);
+  const sceneWidth=Math.max(1,Math.round(Math.min(width,1280,settings?.width??1280)));
+  const sceneHeight=Math.max(1,Math.round(sceneWidth/ratio));
   const captions = project?.tracks.filter(t => t.kind === 'caption' && audible(t, project.tracks)).flatMap(t => t.clips).filter(c => frame >= c.start && frame < c.start + c.duration) ?? [];
   const hasGrade = layers.some(({clip}) => {
     const f = clip.effects?.finishing;
@@ -166,13 +172,13 @@ export function Preview() {
     <div className="preview-heading"><span>PROGRAM MONITOR</span><span>{settings?.width} × {settings?.height}</span></div>
     <div ref={screen} className="preview-screen">
       <div className="picture-composition" aria-label="Layered picture" style={{ width, height: width/ratio }}>
-        {layers.length ? layers.map(({clip, asset, track}) => <PictureLayer key={clip.id} {...{ clip, asset, trackName: track.name, frame, fps: settings!.fps, playing, facePlan, attachmentVersion, proxyVersion }} />) :
+        {layers.length ? layers.map(({clip, asset, track}) => <PictureLayer key={clip.id} {...{ clip, asset, trackName: track.name, frame, fps: settings!.fps, playing, facePlan, attachmentVersion, proxyVersion, sceneWidth, sceneHeight }} />) :
           <div className="preview-empty"><span>StudioCut</span><p>{project && timelineEnd(project.tracks) ? 'No visible video at the playhead' : 'Add a clip to begin your edit'}</p></div>}
         {captions.map(c => <div key={c.id} className={`caption-overlay caption-${c.caption!.preset}`} aria-label="Captions">{c.caption!.words.filter(w => w.end > c.sourceIn && w.start < c.sourceIn + c.duration).map((word, i) => <span key={i} className={frame - c.start + c.sourceIn >= word.start && frame - c.start + c.sourceIn < word.end ? 'active-word' : ''}>{word.text}</span>)}</div>)}
       </div>
     </div>
     <div className="preview-footer"><span>{top ? `${top.asset.name} · ${layers.length} picture layer${layers.length === 1 ? '' : 's'}` : 'No visible picture'}</span>
-      {hasGrade && <span>Grade preview is approximate; custom LUT and RGB balance are export-only.</span>}
+      {hasGrade && <span>Grade preview is approximate; custom LUT and RGB balance are export-only.{layers.some(({asset,clip})=>asset.kind==='scene3d'&&clip.effects?.lut)?' 3D LUT presets apply on export.':''}</span>}
       {facePlan && <span>Face-tracked {facePlan.target} preview is approximate — exact crop applies on export.</span>}
       {!facePlan && layers.some(({clip}) => !!faceTracks[clip.id]) && <span>Multiple layers use the project canvas; tracked cover crop applies on export.</span>}
       {encoderNote && <span>{encoderNote}</span>}

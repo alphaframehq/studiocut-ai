@@ -253,6 +253,7 @@ async fn license_deactivate(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn director_propose(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
     state: State<'_, Workspace>,
     project_id: uuid::Uuid,
     revision: u64,
@@ -266,6 +267,7 @@ async fn director_propose(
     vision: studiocut_ai::director::VisionRequest,
     scope: Option<studiocut_ai::director::ContextScope>,
     crew_task: Option<studiocut_ai::crew_flow::TaskEnvelope>,
+    crew_events: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<studiocut_ai::director::Proposal, String> {
     use tauri::Manager;
     license_gate(&app)?;
@@ -286,15 +288,27 @@ async fn director_propose(
     if crew_task.is_some() && mode != "edit" {
         return Err("Crew task requires edit mode".into());
     }
+    // Tauri Channel implements CommandArg directly, not Deserialize. An
+    // optional JavaScriptChannelId is the documented nested/optional form.
+    let crew_events =
+        crew_events.map(|id| id.channel_on::<_, studiocut_ai::crew_flow::NativeEvent>(webview));
     tauri::async_runtime::spawn_blocking(move || {
+        use studiocut_ai::crew_flow::{NativeEvent, NativePhase};
         let ai = app.state::<AiState>();
+        let publish = |task: &studiocut_ai::crew_flow::TaskEnvelope, phase: NativePhase| {
+            if let Some(channel) = &crew_events {
+                let _ = channel.send(NativeEvent::new(task, phase));
+            }
+        };
         if let Some(task) = &crew_task {
+            task.validate_brief(&instruction)?;
             ai.crew_registry.accept(
                 task,
                 project_id,
                 revision,
                 previous.as_ref().map(|p| (p.id.as_str(), &p.edl)),
             )?;
+            publish(task, NativePhase::Admitted);
         }
         let result = ai.director.propose_scoped(
             &ai.credentials,
@@ -318,17 +332,20 @@ async fn director_propose(
                 })();
                 match outcome {
                     Ok(receipt) => {
+                        publish(&task, NativePhase::ResultReady);
                         proposal.crew_receipt = Some(receipt);
                         Ok(proposal)
                     }
                     Err(error) => {
                         ai.crew_registry.fail(&task);
+                        publish(&task, NativePhase::Failed);
                         Err(error)
                     }
                 }
             }
             (Some(task), Err(error)) => {
                 ai.crew_registry.fail(&task);
+                publish(&task, NativePhase::Failed);
                 Err(error)
             }
             (None, result) => result,
@@ -784,9 +801,19 @@ fn set_asset_bin(
         .iter_mut()
         .find(|a| a.id == asset_id)
         .ok_or("Media not found")?;
+    let procedural = asset.kind == "scene3d";
     asset.bin = bin;
     next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
     next.validate()?;
+    let next = if procedural {
+        state
+            .1
+            .lock()
+            .map_err(|e| e.to_string())?
+            .apply_scene_change(project, next)?
+    } else {
+        next
+    };
     *current = Some(next.clone());
     Ok(next)
 }
@@ -879,6 +906,65 @@ fn add_captions(
     Ok(next)
 }
 
+/// Embedded procedural source: no media import, probing or decoding.
+#[tauri::command]
+fn create_scene3d(
+    state: State<Workspace>,
+    project_id: uuid::Uuid,
+    revision: u64,
+    name: String,
+    scene: studiocut_ai::scene3d::Scene3D,
+) -> Result<Project, String> {
+    let mut current = state.0.lock().map_err(|e| e.to_string())?;
+    let project = current.as_ref().ok_or("No project is open")?;
+    if project.id != project_id || project.revision != revision {
+        return Err("Project changed; reopen the Scene3D draft.".into());
+    }
+    let created_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_millis() as u64;
+    let mut next = studiocut_ai::scene3d::create_scene_asset(
+        project,
+        uuid::Uuid::new_v4(),
+        &name,
+        scene,
+        created_at,
+    )?;
+    next.revision = revision.checked_add(1).ok_or("Revision overflow")?;
+    let next = state
+        .1
+        .lock()
+        .map_err(|e| e.to_string())?
+        .apply_scene_change(project, next)?;
+    *current = Some(next.clone());
+    Ok(next)
+}
+
+#[tauri::command]
+fn update_scene3d(
+    state: State<Workspace>,
+    project_id: uuid::Uuid,
+    revision: u64,
+    asset_id: uuid::Uuid,
+    scene: studiocut_ai::scene3d::Scene3D,
+) -> Result<Project, String> {
+    let mut current = state.0.lock().map_err(|e| e.to_string())?;
+    let project = current.as_ref().ok_or("No project is open")?;
+    if project.id != project_id || project.revision != revision {
+        return Err("Project changed; reopen the Scene3D draft.".into());
+    }
+    let mut next = studiocut_ai::scene3d::update_scene_asset(project, asset_id, scene)?;
+    next.revision = revision.checked_add(1).ok_or("Revision overflow")?;
+    let next = state
+        .1
+        .lock()
+        .map_err(|e| e.to_string())?
+        .apply_scene_change(project, next)?;
+    *current = Some(next.clone());
+    Ok(next)
+}
+
 #[tauri::command]
 fn edit_timeline(
     state: State<Workspace>,
@@ -943,7 +1029,20 @@ fn rename_asset(
 ) -> Result<Project, String> {
     let mut current = state.0.lock().map_err(|e| e.to_string())?;
     let project = current.as_ref().ok_or("No project is open")?;
+    let procedural = project
+        .assets
+        .iter()
+        .any(|a| a.id == asset_id && a.kind == "scene3d");
     let next = studiocut_ai::rename_asset(project, asset_id, name)?;
+    let next = if procedural {
+        state
+            .1
+            .lock()
+            .map_err(|e| e.to_string())?
+            .apply_scene_change(project, next)?
+    } else {
+        next
+    };
     *current = Some(next.clone());
     Ok(next)
 }
@@ -952,7 +1051,20 @@ fn rename_asset(
 fn remove_asset(state: State<Workspace>, asset_id: uuid::Uuid) -> Result<Project, String> {
     let mut current = state.0.lock().map_err(|e| e.to_string())?;
     let project = current.as_ref().ok_or("No project is open")?;
+    let procedural = project
+        .assets
+        .iter()
+        .any(|a| a.id == asset_id && a.kind == "scene3d");
     let next = studiocut_ai::remove_asset(project, asset_id)?;
+    let next = if procedural {
+        state
+            .1
+            .lock()
+            .map_err(|e| e.to_string())?
+            .apply_scene_change(project, next)?
+    } else {
+        next
+    };
     *current = Some(next.clone());
     Ok(next)
 }
@@ -965,6 +1077,20 @@ async fn relink_asset(
     path: String,
 ) -> Result<Project, String> {
     use tauri::Manager;
+    let original = state
+        .0
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or("No project is open")?;
+    let asset = original
+        .assets
+        .iter()
+        .find(|a| a.id == asset_id)
+        .ok_or("Media not found")?;
+    if asset.kind == "scene3d" {
+        return Err("Scene3D is embedded; edit its definition instead of relinking a file.".into());
+    }
     let root = app
         .path()
         .app_local_data_dir()
@@ -977,6 +1103,9 @@ async fn relink_asset(
     .map_err(|e| e.to_string())??;
     let mut current = state.0.lock().map_err(|e| e.to_string())?;
     let project = current.as_ref().ok_or("No project is open")?;
+    if project != &original {
+        return Err("Project changed while relinking media; retry.".into());
+    }
     let next = studiocut_ai::relink_asset(project, asset_id, probed)?;
     *current = Some(next.clone());
     Ok(next)
@@ -1497,15 +1626,72 @@ async fn choose_export_path(
     .map_err(|e| e.to_string())?
 }
 
+/// Stage native-owned, revision-bound 3D frame inputs. Frames are generated
+/// by the very same scene renderer as the interactive program monitor; the
+/// edit itself is never flattened, imported or changed.
+#[tauri::command]
+fn scene_export_begin(
+    app: tauri::AppHandle,
+    state: State<Workspace>,
+    frames: State<studiocut_ai::scene_frames::SceneFrames>,
+    project_id: uuid::Uuid,
+    revision: u64,
+    mut settings: studiocut_ai::filtergraph::ExportSettings,
+) -> Result<studiocut_ai::scene_frames::SceneFramePlan, String> {
+    use tauri::Manager;
+    license_gate(&app)?;
+    let project = analysis_snapshot(&state, project_id, revision)?;
+    project
+        .render_settings
+        .apply_to_export(&project, &mut settings);
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("scene-render");
+    frames.begin(&project, &settings, &root)
+}
+
+#[tauri::command]
+async fn scene_export_frame(
+    app: tauri::AppHandle,
+    state: State<'_, Workspace>,
+    project_id: uuid::Uuid,
+    revision: u64,
+    token: uuid::Uuid,
+    asset_id: uuid::Uuid,
+    frame: u32,
+    png_base64: String,
+) -> Result<(), String> {
+    use tauri::Manager;
+    let project = analysis_snapshot(&state, project_id, revision)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<studiocut_ai::scene_frames::SceneFrames>()
+            .push_frame(&project, token, asset_id, frame, &png_base64)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn scene_export_discard(
+    frames: State<studiocut_ai::scene_frames::SceneFrames>,
+    token: uuid::Uuid,
+) -> Result<(), String> {
+    frames.cancel(token)
+}
+
 #[tauri::command]
 fn export_start(
     app: tauri::AppHandle,
     state: State<Workspace>,
     exports: State<studiocut_ai::render::ExportManager>,
+    frames: State<studiocut_ai::scene_frames::SceneFrames>,
     project_id: uuid::Uuid,
     revision: u64,
     output: String,
     mut settings: studiocut_ai::filtergraph::ExportSettings,
+    scene_token: Option<uuid::Uuid>,
 ) -> Result<studiocut_ai::render::Snapshot, String> {
     license_gate(&app)?;
     use tauri::Manager;
@@ -1526,7 +1712,10 @@ fn export_start(
         .app_local_data_dir()
         .map_err(|e| e.to_string())?
         .join("media");
-    exports.start_with_media_root(project, output.into(), settings, Some(root))
+    let scenes = scene_token
+        .map(|token| frames.take(&project, token, &settings))
+        .transpose()?;
+    exports.start_with_scene_sources(project, output.into(), settings, Some(root), scenes)
 }
 #[tauri::command]
 fn export_status(
@@ -1564,8 +1753,12 @@ fn main() {
         .manage(Workspace::default())
         .manage(AiState::default())
         .manage(studiocut_ai::render::ExportManager::default())
+        .manage(studiocut_ai::scene_frames::SceneFrames::default())
         .manage(studiocut_ai::mcp::McpCredentials::default())
         .invoke_handler(tauri::generate_handler![
+            scene_export_begin,
+            scene_export_frame,
+            scene_export_discard,
             export_start,
             choose_export_path,
             export_status,
@@ -1602,6 +1795,8 @@ fn main() {
             set_markers,
             set_render_settings,
             edit_timeline,
+            create_scene3d,
+            update_scene3d,
             playback_source,
             audio_chunk,
             detect_silence,

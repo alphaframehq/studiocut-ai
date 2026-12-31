@@ -17,6 +17,8 @@ pub mod project_file;
 pub mod proxy;
 pub mod render;
 pub mod render_settings;
+pub mod scene3d;
+pub mod scene_frames;
 pub mod scopes;
 pub mod thumbnail;
 pub mod timeline;
@@ -72,7 +74,7 @@ pub struct Project {
 
 impl Project {
     pub fn validate(&self) -> Result<(), String> {
-        if ![1, 2, 3, 4, 5, 6].contains(&self.schema_version)
+        if ![1, 2, 3, 4, 5, 6, 7].contains(&self.schema_version)
             || self.revision > 9_007_199_254_740_991
             || (self.schema_version == 1 && (self.revision != 0 || !self.assets.is_empty()))
         {
@@ -96,6 +98,25 @@ impl Project {
         let mut ids = std::collections::HashSet::new();
         for asset in &self.assets {
             asset.validate()?;
+            if let Some(scene) = &asset.scene3d {
+                if scene3d::scene_id_conflicts(self, asset.id) {
+                    return Err(
+                        "Scene3D asset ID collides with an existing project identity.".into(),
+                    );
+                }
+                if self.schema_version < 7
+                    || asset.width != Some(s.width)
+                    || asset.height != Some(s.height)
+                    || asset.fps != Some(f64::from(s.fps))
+                    || asset.duration.is_none_or(|d| {
+                        (d - f64::from(scene.duration_frames) / f64::from(s.fps)).abs() > 1e-9
+                    })
+                {
+                    return Err(
+                        "Scene3D metadata must match the v7 project canvas and frame rate".into(),
+                    );
+                }
+            }
             if !ids.insert(asset.id) {
                 return Err("Duplicate project asset".into());
             }
@@ -115,7 +136,7 @@ impl Project {
                 return Err("Invalid timeline marker".into());
             }
         }
-        self.render_settings.validate(s.fps)?;
+        self.render_settings.validate_for_project(self)?;
         Ok(())
     }
 }
@@ -277,6 +298,11 @@ pub fn relink_asset(
         .iter_mut()
         .find(|a| a.id == asset_id)
         .ok_or("Media not found")?;
+    if asset.kind == "scene3d" || probed.kind == "scene3d" {
+        return Err(
+            "Scene3D is an embedded procedural source; edit its scene, not a file relink.".into(),
+        );
+    }
     // Keep the original id (clips reference it) and import time; take
     // everything else from the fresh probe.
     let old_id = asset.id;
@@ -295,7 +321,7 @@ pub fn relink_asset(
 pub fn missing_assets(project: &Project) -> Vec<Uuid> {
     let mut missing = vec![];
     for asset in &project.assets {
-        if media::verified_source(asset).is_err() {
+        if asset.kind != "scene3d" && media::verified_source(asset).is_err() {
             missing.push(asset.id);
         }
     }

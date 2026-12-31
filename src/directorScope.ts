@@ -1,4 +1,5 @@
 import type { Project } from './project';
+import { compileEdl, type Edl } from './edl';
 
 export type ContextScope =
   | { kind: 'project' }
@@ -59,7 +60,8 @@ export function outboundCatalog(project: Project, scope: ContextScope) {
   let remaining = 200, textRemaining = 8000;
   const assets = scoped.assets.slice(0,100).map(a => ({
     id:a.id, name:Array.from(a.name).slice(0,120).join(''), kind:a.kind,
-    frames:a.duration === null ? null : Math.floor(a.duration * project.settings.fps),
+    frames:a.scene3d?.durationFrames ?? (a.duration === null ? null : Math.floor(a.duration * project.settings.fps)),
+    ...(a.scene3d ? {scene3d:a.scene3d} : {}),
     audio:a.audioStream !== null, video:a.videoStream !== null,
   }));
   const tracks = scoped.tracks.filter(t => !limited || t.clips.length).map(t => {
@@ -83,4 +85,22 @@ export function outboundCatalog(project: Project, scope: ContextScope) {
   if (bytes > 96000) throw new Error('Context exceeds 96 KB; select a smaller scene or clip.');
   return { data, bytes, omittedAssets:project.assets.length-assets.length,
     omittedClips:project.tracks.reduce((n,t)=>n+t.clips.length,0)-(200-remaining) };
+}
+
+
+/** Native/TS parity: updating a procedural source changes every timeline reference,
+ * even if the clip objects themselves are unchanged. */
+export function validateScopedProposal(project:Project,scoped:Project,edl:Edl) {
+  if(edl.operations.some(op=>op.type==='ripple'))throw new Error('Scoped draft would ripple the full timeline.');
+  const allowed=new Set(scoped.tracks.flatMap(t=>t.clips.map(c=>c.id)));
+  for(const op of edl.operations)if(op.type==='sceneUpdate'&&project.tracks.flatMap(t=>t.clips)
+    .some(c=>c.assetId===op.assetId&&!allowed.has(c.id)))throw new Error('Scene update affects a reference outside the selected scope; choose whole project or include every reference.');
+  compileEdl(scoped,edl);
+  const next=compileEdl(project,edl);
+  for(const track of project.tracks) {
+    const after=next.tracks.find(t=>t.id===track.id);
+    if(!after)throw new Error('Scoped draft removed a track.');
+    for(const clip of track.clips)if(!allowed.has(clip.id)&&!after.clips.some(c=>JSON.stringify(c)===JSON.stringify(clip)))throw new Error('Scoped edit would change footage outside the selected scope.');
+  }
+  return next;
 }

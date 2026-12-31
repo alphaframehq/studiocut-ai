@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { compileEdl, type Edl, type Operation } from './edl';
 import type { Project } from './project';
 import type { Cut, Scene } from './analysis';
-import { newId, timelineEnd } from './timeline';
+import { newId, timelineEnd, sourceFrameLimit } from './timeline';
 import { scopedProject, wholeProject, type ContextScope } from './directorScope';
 import { builtInRoleInstructions, guidanceFor, type AgentRole, type Guidance } from './crewFlow';
 
@@ -60,7 +60,7 @@ export type Evidence = {
 export async function inspectShot(project: Project, clipId: string, step: (s: string) => void) {
   const clip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === clipId);
   const asset = project.assets.find((a) => a.id === clip?.assetId);
-  if (!clip || !asset || clip.caption || asset.kind === 'image')
+  if (!clip || !asset || clip.caption || (asset.kind === 'image' || asset.kind === 'scene3d'))
     throw new Error('Select a video or audio clip to analyse.');
   if ((clip.effects?.finishing?.speed ?? 1) !== 1)
     throw new Error('Analyse the original at 1× speed before retiming.');
@@ -130,7 +130,7 @@ export function assemble(project: Project, scope: ContextScope = wholeProject): 
         .map(c => ({asset:scoped.assets.find(a=>a.id===c.assetId)!, sourceIn:c.sourceIn,
           duration:Math.floor(c.duration * (c.effects?.finishing?.speed ?? 1))}))
     : scoped.assets.filter(a=>a.kind !== 'audio').map(asset=>({
-        asset, sourceIn:0, duration:Math.floor((asset.duration ?? 5) * project.settings.fps)}));
+        asset, sourceIn:0, duration:asset.kind==='image'?5*project.settings.fps:sourceFrameLimit(asset,project.settings.fps)}));
   if (!candidates.length) throw new Error('No visual media in this scope. Choose a bin or visual clip.');
   const operations: Operation[] = [];
   const video = newId(),

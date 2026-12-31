@@ -118,6 +118,7 @@ export function AnalysisPanel() {
   const seekScene = (s: Scene) => { if (clip) seek(clip.start + Math.round(s.start * fps)); };
   async function run(kind: 'silence' | 'transcribe' | 'status' | 'scenes' | 'fillers' | 'energy' | 'rough') {
     if (!native || !project || busy) return;
+    if(kind!=='status'&&asset?.kind==='scene3d'){setFailure('File-based shot analysis is unavailable for a virtual 3D scene. Edit object animation in the 3D inspector.');return;}
     setFailure(''); setStatus(kind === 'silence' ? 'Analyzing 50 ms RMS windows…' : kind === 'status' ? 'Checking local installation…' : kind === 'scenes' ? 'Detecting scenes (heuristic)…' : kind === 'fillers' ? 'Finding filler words…' : kind === 'energy' ? 'Reading waveform peaks…' : kind === 'rough' ? 'Combining your analysis results…' : 'Transcribing selected audio…');
     useProject.setState({ busy: true, playing: false });
     const snapshot = { projectId: project.id, revision: project.revision, clipId: selected };
@@ -191,6 +192,7 @@ export function AnalysisPanel() {
   }
   async function runGap(kind: 'speakers' | 'beats' | 'reframe' | 'motion-reframe' | 'face-reframe') {
     if (!native || !project || busy) return;
+    if(asset?.kind==='scene3d'){setFailure('File-based shot analysis is unavailable for a virtual 3D scene. Edit object animation in the 3D inspector.');return;}
     setFailure('');
     useProject.setState({ busy: true, playing: false });
     const snapshot = { projectId: project.id, revision: project.revision, clipId: selected };
@@ -283,7 +285,7 @@ export function AnalysisPanel() {
     <fieldset disabled={busy}><legend>04 · Scenes (heuristic)</legend>
       <p>Heuristic scene detection: FFmpeg scene-change filter plus a luma brightness/texture score. Not ML, no face detection — a high score only means the shot looks normally exposed and textured.</p>
       <div className="analysis-fields"><label>Scene threshold · 0.1–0.9<input type="number" min="0.1" max="0.9" step="0.1" value={sceneThreshold} onChange={e => setSceneThreshold(Number(e.target.value))} /></label></div>
-      <button disabled={!native || !clip || asset?.videoStream == null || busy} onClick={() => void run('scenes')}>Detect scenes</button>
+      <button disabled={!native || !clip || asset?.videoStream == null || asset.kind==='scene3d' || busy} onClick={() => void run('scenes')}>Detect scenes</button>
       {scenes && <div className="cut-review"><h3>{scenes.length} scene{scenes.length === 1 ? '' : 's'} · first 300 s of the clip</h3>{scenes.length === 0 && <p>No scene changes found at this threshold.</p>}{scenes.map((s, i) => <div className="cut-range" key={i}><span>{s.start.toFixed(2)}–{s.end.toFixed(2)}s · score {s.score === null ? '—' : `${s.score}/100`}</span><button onClick={() => seekScene(s)}>Seek</button></div>)}{bestScene && bestScene.score !== null && <button onClick={() => seekScene(bestScene)}>Jump to best scene · {bestScene.score}/100</button>}</div>}
     </fieldset>
     <fieldset disabled={busy}><legend>05 · Filler words & energy</legend>
@@ -306,9 +308,9 @@ export function AnalysisPanel() {
       <button disabled={!current || !result?.transcript} onClick={() => void runGap('speakers')}>Detect speaker turns</button>
       <button disabled={!eligible} onClick={() => void runGap('beats')}>Detect beats</button>
       <label>Reframe target<select value={reframeTarget} onChange={e => setReframeTarget(e.target.value)}><option value="9:16">9:16 · vertical</option><option value="1:1">1:1 · square</option></select></label>
-      <button disabled={!native || !clip || asset?.videoStream == null || busy} onClick={() => void runGap('reframe')}>Plan reframe</button>
-      <button disabled={!native || !clip || asset?.videoStream == null || busy} onClick={() => void runGap('motion-reframe')}>Plan motion-weighted reframe</button>
-      <button disabled={!native || !clip || asset?.videoStream == null || busy} onClick={() => void runGap('face-reframe')}>Plan face-tracked reframe</button>
+      <button disabled={!native || !clip || asset?.videoStream == null || asset.kind==='scene3d' || busy} onClick={() => void runGap('reframe')}>Plan reframe</button>
+      <button disabled={!native || !clip || asset?.videoStream == null || asset.kind==='scene3d' || busy} onClick={() => void runGap('motion-reframe')}>Plan motion-weighted reframe</button>
+      <button disabled={!native || !clip || asset?.videoStream == null || asset.kind==='scene3d' || busy} onClick={() => void runGap('face-reframe')}>Plan face-tracked reframe</button>
       {speakers && <div className="cut-review"><h3>{speakers.turns.length} speaker turn{speakers.turns.length === 1 ? '' : 's'} · {speakers.method} · overall confidence {(speakers.confidence * 100).toFixed(0)}%</h3>{speakers.turns.length === 0 && <p>No turns found — transcribe a longer passage first.</p>}{speakers.turns.map((t, i) => <div className="cut-range" key={i}><span>{t.speaker ?? 'Unknown speaker'} · {t.start.toFixed(2)}–{t.end.toFixed(2)}s · {t.wordCount} words · {(t.confidence * 100).toFixed(0)}% confidence</span><button onClick={() => seek(clip!.start + Math.round(t.start * fps))}>Seek</button></div>)}<p>{speakers.note}</p></div>}
       {beats && <div className="cut-review"><h3>{beats.bpm === null ? 'No stable tempo' : `${beats.bpm.toFixed(1)} BPM`} · {beats.method}</h3><p>Confidence {(beats.confidence * 100).toFixed(0)}% · tempo stability {(beats.tempoStability * 100).toFixed(0)}% · {beats.beats.length} beats.</p><p>{beats.note}</p></div>}
       {reframe && <div className="cut-review"><h3>Reframe {reframe.target} · {reframe.method}</h3><p>Source {reframe.sourceWidth}×{reframe.sourceHeight} → crop {reframe.crop.width}×{reframe.crop.height} at {reframe.crop.x},{reframe.crop.y}.</p>{reframe.motionConfidence !== null && <p>Motion confidence {(reframe.motionConfidence * 100).toFixed(0)}% — the crop follows the highest-motion region at the playhead.</p>}{reframe.method === 'face-tracked' && <>{reframe.faceConfidence !== null && <p>Face confidence {(reframe.faceConfidence * 100).toFixed(0)}% — the crop follows the detected face.</p>}{reframe.keyframes.length > 0 && <p>Track: {reframe.keyframes.map(k => `${k.tSeconds.toFixed(2)}s → (${(k.focusX * 100).toFixed(0)}%, ${(k.focusY * 100).toFixed(0)}%)`).join(' · ')}</p>}</>}<p>FFmpeg filter: <code>{reframe.ffmpegFilter}</code></p><p>{reframe.note}</p></div>}

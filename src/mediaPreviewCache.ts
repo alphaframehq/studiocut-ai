@@ -21,7 +21,7 @@ function jpegData(bytes:number[]) {
 }
 /** One fingerprint-keyed preview request shared by bins and all timeline instances. */
 export function cachedMediaPreview(asset:Asset):Promise<CachedPreview> {
-  if(!native)return Promise.resolve({});
+  if(!native||asset.kind==='scene3d')return Promise.resolve({});
   const key=assetFingerprint(asset);
   return touch(previews,key)??boundedSet(previews,key,invoke<{thumbnail:number[]|null;peaks:number[]|null}>('media_preview',{id:asset.id}).then(data=>({
     image:Array.isArray(data?.thumbnail)?jpegData(data.thumbnail):undefined,
@@ -55,6 +55,7 @@ function waitForVideo(video:HTMLVideoElement,event:'loadeddata'|'seeked',action:
   });
 }
 export function sampleSourceFrames(asset:Asset,seconds:number[],generation=frameGeneration()):Promise<(string|null)[]> {
+  if(asset.kind==='scene3d')return Promise.resolve(seconds.map(()=>null));
   const base=assetFingerprint(asset)+':'+generation;
   const pending:Array<{time:number;done:(value:string|null)=>void}> = [];
   // Only queue bounded groups of visible tiles. Excess requests remain honestly unavailable.

@@ -118,7 +118,7 @@ export function ScopesPanel() {
   const atSeconds = active && project ? (active.sourceIn + (frame - active.start) * speed) / project.settings.fps : 0;
 
   useEffect(() => {
-    if (!project || !active || !asset) { setScopes(null); return; }
+    if (!project || !active || !asset || asset.kind==='scene3d') { setScopes(null);setBusy(false);setError('');return; }
     setBusy(true);
     const timer = setTimeout(() => {
       void invoke<ScopeData>('analyze_scopes', { projectId: project.id, revision: project.revision, clipId: active.id, atSeconds, fullResolution })
@@ -137,7 +137,7 @@ export function ScopesPanel() {
   }, [scopes]);
 
   const refresh = async () => {
-    if (!project || !active) return;
+    if (!project || !active || asset?.kind==='scene3d') return;
     setBusy(true);
     setError('');
     try {
@@ -147,7 +147,7 @@ export function ScopesPanel() {
 
   return <section className="scopes-panel" aria-label="Colour scopes">
     <header><strong>Scopes</strong><span>WAVEFORM · HISTOGRAM · VECTORSCOPE</span></header>
-    <p className="finish-note">{fullResolution ? FULL_RESOLUTION_NOTE : APPROXIMATION_NOTE}</p>
+    <p className="finish-note">{asset?.kind==='scene3d'?'Live 3D source is not a native video file; these native file scopes are unavailable for it. Review the composited render for delivery measurements.':fullResolution ? FULL_RESOLUTION_NOTE : APPROXIMATION_NOTE}</p>
     <label className="finish-note" style={{ display: 'flex', gap: 8, alignItems: 'center' }}><input type="checkbox" checked={fullResolution} onChange={e => setFullResolution(e.target.checked)} />Full-resolution sampling (slower — analyses the native frame instead of a 320 px sample)</label>
     {asset ? <p className="finish-note">Frame at the playhead — {asset.name} · {scopes ? `${scopes.sampleWidth} × ${scopes.sampleHeight} sample frame` : 'sampling…'}</p> : <p className="finish-note">Place the playhead over a video clip to inspect its frame.</p>}
     {error && <p className="error" role="alert">{error}</p>}
@@ -157,7 +157,7 @@ export function ScopesPanel() {
       <figure style={{ margin: 0 }}><figcaption>Vectorscope (chroma)</figcaption><canvas ref={vectorscopeRef} width={200} height={200} style={{ width: '100%', maxWidth: 200, display: 'block' }} /></figure>
     </div>
     <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-      <button className="button secondary" onClick={() => void refresh()} disabled={busy || !active}>{busy ? 'Sampling…' : 'Refresh scopes'}</button>
+      <button className="button secondary" onClick={() => void refresh()} disabled={busy || !active || asset?.kind==='scene3d'}>{busy ? 'Sampling…' : 'Refresh scopes'}</button>
       {scopes?.approximate && <span className="finish-note" style={{ alignSelf: 'center' }}>Approximate — downscaled sample frame</span>}
       {scopes?.fullResolution && <span className="finish-note" style={{ alignSelf: 'center' }}>Full resolution — native frame, no downscaling</span>}
     </div>

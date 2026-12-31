@@ -168,6 +168,7 @@ fn portable_decisions_round_trip_undo_and_ignore_changed_sources() {
         channels: Some(2),
         created_at: 0,
         bin: String::new(),
+        scene3d: None,
     };
     let clip = Clip {
         id: Uuid::new_v4(),

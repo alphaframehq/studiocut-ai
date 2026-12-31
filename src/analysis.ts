@@ -95,5 +95,5 @@ export function addCaptions(project: Project, clipId: string, transcript: Transc
     track.clips.push({ id: newId(), assetId: source.assetId, linkId: null, start: source.start + start - source.sourceIn, sourceIn: start, duration: end - start, caption: { preset, timing: transcript.timing, words: group } });
   }
   if (!track.clips.length) throw new Error('No speech spans at least one project frame.');
-  return validateProject({ ...project, schemaVersion: project.schemaVersion >= 6 ? 6 : project.schemaVersion >= 5 ? 5 : 4, revision: project.revision + 1, tracks: [...project.tracks, track] });
+  return validateProject({ ...project, schemaVersion: project.schemaVersion >= 7 ? 7 : project.schemaVersion >= 6 ? 6 : project.schemaVersion >= 5 ? 5 : 4, revision: project.revision + 1, tracks: [...project.tracks, track] });
 }

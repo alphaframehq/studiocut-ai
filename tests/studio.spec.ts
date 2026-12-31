@@ -50,6 +50,7 @@ async function native(page: Page) {
     w.sent = [];
     w.__TAURI_INTERNALS__ = {
       convertFileSrc: () => '',
+      transformCallback: () => 1, unregisterCallback: () => {},
       invoke: async (cmd: string, args: any) => {
         w.calls.push({ cmd, args });
         if (cmd === 'open_project') return { project: structuredClone(p), path: '/test.studiocut' };
@@ -86,7 +87,9 @@ async function native(page: Page) {
         if (cmd === 'crew_stop') return {run:args.run,accepted:true,inFlight:true};
         if (cmd === 'director_propose') {
           const n = w.calls.filter((v: any) => v.cmd === cmd).length;
+          if(args.crewTask)args.crewEvents?.onmessage?.({task:args.crewTask,phase:'admitted',ordinal:args.crewTask.sequence*2-1});
           if (w.failAt === n) throw new Error('Simulated failure');
+          if(args.crewTask)args.crewEvents?.onmessage?.({task:args.crewTask,phase:'result-ready',ordinal:args.crewTask.sequence*2});
           return {
             id: 'pass' + n,
             ...(args.crewTask ? {crewReceipt:{task:args.crewTask,proposalId:'pass'+n,stopAfterTask:false}} : {}),

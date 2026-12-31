@@ -105,6 +105,15 @@ impl Kind {
     deny_unknown_fields
 )]
 pub enum Operation {
+    SceneCreate {
+        asset_id: Uuid,
+        name: String,
+        scene: crate::scene3d::Scene3D,
+    },
+    SceneUpdate {
+        asset_id: Uuid,
+        scene: crate::scene3d::Scene3D,
+    },
     AddTrack {
         #[serde(alias = "track_id")]
         track_id: Uuid,
@@ -284,6 +293,23 @@ pub fn compile(project: &Project, edl: &Edl) -> Result<Project, String> {
     next.schema_version = project.schema_version.max(5);
     for op in &edl.operations {
         match op {
+            Operation::SceneCreate {
+                asset_id,
+                name,
+                scene,
+            } => {
+                fresh(&next, *asset_id)?;
+                next = crate::scene3d::create_scene_asset(
+                    &next,
+                    *asset_id,
+                    name,
+                    scene.clone(),
+                    project.created_at,
+                )?;
+            }
+            Operation::SceneUpdate { asset_id, scene } => {
+                next = crate::scene3d::update_scene_asset(&next, *asset_id, scene.clone())?;
+            }
             Operation::AddTrack {
                 track_id,
                 name,
@@ -320,7 +346,7 @@ pub fn compile(project: &Project, edl: &Edl) -> Result<Project, String> {
                     return Err("Placement requires the matching track kind".into());
                 }
                 if clip.effects.as_ref().is_some_and(|e| e.finishing.is_some()) {
-                    next.schema_version = 6;
+                    next.schema_version = next.schema_version.max(6);
                 }
                 track.clips.push(clip.clone());
             }
@@ -473,13 +499,21 @@ pub fn compile(project: &Project, edl: &Edl) -> Result<Project, String> {
                             "Retiming requires timed media; trim still images instead".into()
                         );
                     }
+                    if *speed != 1.0
+                        && next
+                            .assets
+                            .iter()
+                            .any(|a| a.id == clip.asset_id && a.kind == "scene3d")
+                    {
+                        return Err("Dynamic 3D export currently requires 1× scene speed.".into());
+                    }
                     clip.effects
                         .get_or_insert_with(Effects::default)
                         .finishing
                         .get_or_insert_with(crate::finishing::Finishing::default)
                         .speed = *speed;
                 }
-                next.schema_version = 6;
+                next.schema_version = next.schema_version.max(6);
             }
             Operation::Grade { clip_id, .. }
             | Operation::Transform { clip_id, .. }
@@ -502,11 +536,7 @@ pub fn compile(project: &Project, edl: &Edl) -> Result<Project, String> {
                     .iter()
                     .find(|a| a.id == clip.asset_id)
                     .ok_or("Clip asset not found")?;
-                let max = if asset.kind == "image" {
-                    21600 * next.settings.fps
-                } else {
-                    (asset.duration.unwrap_or(0.0) * next.settings.fps as f64).floor() as u32
-                };
+                let max = asset.source_frame_limit(next.settings.fps);
                 let finishing = clip
                     .effects
                     .get_or_insert_with(Effects::default)
@@ -545,7 +575,7 @@ pub fn compile(project: &Project, edl: &Edl) -> Result<Project, String> {
                     _ => unreachable!("matched finishing operation"),
                 }
                 finishing.validate(kind, max)?;
-                next.schema_version = 6;
+                next.schema_version = next.schema_version.max(6);
             }
         }
         for track in &mut next.tracks {
@@ -568,6 +598,9 @@ pub fn apply(project: &Project, edl: &Edl, history: &mut History) -> Result<Proj
         return Err("Proposal has no edits to apply".into());
     }
     let next = compile(project, edl)?;
+    if next.assets != project.assets {
+        return history.apply_scene_change(project, next);
+    }
     let mut upgraded = project.clone();
     upgraded.schema_version = project.schema_version.max(5);
     history.apply(&upgraded, next.tracks, project.revision)

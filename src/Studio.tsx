@@ -15,6 +15,7 @@ import {
   Clapperboard,
   CheckCircle2,
   FileOutput,
+  Box,
 } from 'lucide-react';
 import { native, useProject } from './store';
 import { getRecentProjects } from './preferences';
@@ -31,13 +32,14 @@ import { AudioMixer } from './AudioMixer';
 import { ProxyToggle } from './ProxyToggle';
 import { SetupCheck } from './SetupCheck';
 import { SourceMonitor } from './SourceMonitor';
+import { Scene3DPanel } from './Scene3DPanel';
 import { studioHref, type Stage, type Panel, type StudioRoute } from './routes';
 import { timelineEnd } from './timeline';
 
 const tools = [
   ['media', MediaLibrary], ['director', DirectorPanel], ['analysis', AnalysisPanel],
   ['inspector', FinishingPanel], ['audio', AudioMixer], ['scopes', ScopesPanel],
-  ['proxies', ProxyToggle], ['connections', ApiConnectionsPanel], ['mcp', McpPanel],
+  ['proxies', ProxyToggle], ['connections', ApiConnectionsPanel], ['mcp', McpPanel], ['scene3d', Scene3DPanel],
 ] as const;
 type Tool = (typeof tools)[number][0] | 'edit' | 'review' | 'deliver';
 const stages = [
@@ -48,7 +50,7 @@ const stagePanels: Record<Stage, readonly [Panel, string, typeof Film][]> = {
   media: [['proxies', 'Proxies', GalleryVerticalEnd]],
   director: [['connections', 'APIs', Unplug], ['mcp', 'MCP', Workflow]],
   edit: [['analysis', 'Analysis', Captions]],
-  finish: [['audio', 'Mixer', AudioLines], ['scopes', 'Scopes', ScanLine]],
+  finish: [['audio', 'Mixer', AudioLines], ['scopes', 'Scopes', ScanLine], ['scene3d', '3D Scene', Box]],
   review: [], deliver: [],
 };
 const descriptions: Record<Stage, string> = {
@@ -183,11 +185,12 @@ function WorkflowPanel({ stage, projectId, openExport }: { stage: 'edit' | 'revi
     <p>{project.assets.length} sources · {count} clips · {duration.toFixed(2)} seconds</p>
     {stage === 'edit' ? <>
       <p>{selected ? 'A clip is selected. Trim, split, move or finish it using the timeline.' : 'Select a clip in the timeline to edit. Add footage from Media or draft an assembly with the Director.'}</p>
-      {sourceAsset&&<button className="button primary" onClick={()=>setSourceOpen(true)}>Open selected clip source</button>}
-      {sourceOpen&&sourceAsset&&<SourceMonitor asset={sourceAsset} close={()=>setSourceOpen(false)}/>}
+      {sourceAsset&&sourceAsset.kind!=='scene3d'&&<button className="button primary" onClick={()=>setSourceOpen(true)}>Open selected clip source</button>}
+      {sourceOpen&&sourceAsset&&sourceAsset.kind!=='scene3d'&&<SourceMonitor asset={sourceAsset} close={()=>setSourceOpen(false)}/>}
       <a className="button secondary" href={studioHref(projectId, 'media')}>Source media</a>
       <a className="button secondary" href={studioHref(projectId, 'director')}>AI Director</a>
       <a className="button secondary" href={studioHref(projectId, 'finish')}>Inspector</a>
+      <a className="button secondary" href={studioHref(projectId, 'finish','scene3d')}>{sourceAsset?.kind==='scene3d'?'Edit 3D scene':'Create 3D scene'}</a>
       <ProjectInfo />
     </> : <>
       <ul className="workflow-checklist">
@@ -210,7 +213,7 @@ function Dock({ route, projectId, openExport }: { route: StudioRoute; projectId:
       if (tool !== id && (!seen.has(id) || id === 'scopes')) return null;
       return <div key={id} hidden={tool !== id} className="dock-panel">
         {id === 'media' && <h2>Media library</h2>}
-        <Component />
+        {id==='scene3d'?<Scene3DPanel active={tool===id}/>:<Component />}
         {id === 'media' && <ProjectInfo />}
       </div>;
     })}

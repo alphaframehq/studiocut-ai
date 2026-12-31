@@ -39,7 +39,7 @@ export function ProxyToggle() {
   const [error, setError] = useState('');
   const [useProxy, setUseProxy] = useState(false);
   const active = project?.tracks.filter(t => t.kind === 'video' && audible(t, project.tracks)).flatMap(t => t.clips.filter(c => c.start <= frame && c.start + c.duration > frame))[0];
-  const asset = project?.assets.find(a => a.id === active?.assetId);
+  const asset = project?.assets.find(a => a.id === active?.assetId&&a.kind!=='scene3d');
   const assetId = asset?.id;
   const latestAsset = useRef(assetId);latestAsset.current=assetId;
   const activeProxyJob = useJobs(s=>Object.values(s.records).some(job=>job.id.startsWith(`proxy:${assetId}:`)&&activeJob(job)));

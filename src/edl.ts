@@ -1,9 +1,12 @@
-import { validateProject, type Project } from './project';
+import { validateProject, createSceneAsset, updateSceneAsset, type Project } from './project';
+import { validateScene3D, type Scene3D } from './scene3d';
 import { rippleDelete } from './analysis';
 import { defaultFinishing, validateFinishing, validateMask, type ClipMask, type TransformKey } from './finishing';
-import { sourceOffset, type Clip, type Track, type ZoomKey, type GainKey, type Lut } from './timeline';
+import { sourceOffset, sourceFrameLimit, type Clip, type Track, type ZoomKey, type GainKey, type Lut } from './timeline';
 
 export type Operation =
+  | { type: 'sceneCreate'; assetId: string; name: string; scene: Scene3D }
+  | { type: 'sceneUpdate'; assetId: string; scene: Scene3D }
   | { type: 'addTrack'; trackId: string; name: string; kind: Track['kind'] }
   | { type: 'insert' | 'broll' | 'sfx' | 'captions'; trackId: string; clip: Clip }
   | { type: 'move'; clipId: string; start: number }
@@ -24,6 +27,7 @@ export type Operation =
   | { type: 'audioFinish'; clipId: string; denoise: boolean; level: boolean; role: 'normal' | 'voice' | 'music'; autoDuck: boolean; gain: number };
 export type Edl = { version: 1; projectId: string; baseRevision: number; summary: string; operations: Operation[] };
 const fields: Record<Operation['type'], string[]> = {
+  sceneCreate: ['assetId','name','scene'], sceneUpdate: ['assetId','scene'],
   addTrack: ['trackId', 'name', 'kind'], insert: ['trackId', 'clip'], broll: ['trackId', 'clip'], sfx: ['trackId', 'clip'], captions: ['trackId', 'clip'],
   move: ['clipId', 'start'], trim: ['clipId', 'start', 'sourceIn', 'duration'], split: ['clipId', 'frame', 'rightIds', 'rightLinkId'], delete: ['clipId'], ripple: ['start', 'end'],
   jCut: ['clipId', 'frames'], lCut: ['clipId', 'frames'], zoom: ['clipId', 'keys'], lut: ['clipId', 'preset'], duck: ['clipId', 'keys'], captionStyle: ['clipId', 'caption'],
@@ -60,8 +64,12 @@ export function parseEdl(value: unknown): Edl {
   for (const op of value.operations) {
     if (!op || typeof op.type !== 'string' || !Object.hasOwn(fields, op.type)) throw new Error('Unsupported EDL operation.');
     object(op, ['type', ...fields[op.type as Operation['type']]]);
-    for (const key of ['clipId', 'trackId']) if (key in op && !uuid(op[key])) throw new Error('Invalid operation ID.');
+    for (const key of ['clipId', 'trackId', 'assetId']) if (key in op && !uuid(op[key])) throw new Error('Invalid operation ID.');
     for (const key of ['start', 'end', 'sourceIn', 'duration', 'frame', 'frames']) if (key in op && !uint(op[key])) throw new Error('Frames must be unsigned integers, never clamped.');
+    if (op.type === 'sceneCreate' || op.type === 'sceneUpdate') {
+      validateScene3D(op.scene);
+      if(op.type==='sceneCreate' && typeof op.name!=='string') throw new Error('Invalid scene name.');
+    }
     if (op.type === 'addTrack' && (typeof op.name !== 'string' || !['video', 'audio', 'caption'].includes(op.kind as string))) throw new Error('Invalid track.');
     if ('clip' in op) {
       object(op.clip, ['id', 'assetId', 'linkId', 'start', 'sourceIn', 'duration'], ['caption', 'effects']);
@@ -85,7 +93,7 @@ export function compileEdl(project: Project, value: unknown): Project {
   validateProject(project);
   const edl = parseEdl(value);
   if (edl.projectId !== project.id || edl.baseRevision !== project.revision) throw new Error('Wrong project or stale revision. Generate a new proposal.');
-  let next = structuredClone(project); next.schemaVersion = project.schemaVersion >= 6 ? 6 : 5;
+  let next = structuredClone(project); next.schemaVersion = Math.max(project.schemaVersion, 5) as Project['schemaVersion'];
   const fresh = (id: string) => { if (!uuid(id) || next.assets.some(a => a.id === id) || next.tracks.some(t => t.id === id || t.clips.some(c => c.id === id || c.linkId === id))) throw new Error('New ID must be a unique UUID v4.'); };
   const targets = (id: string, linked = true) => {
     const source = next.tracks.flatMap(t => t.clips).find(c => c.id === id);
@@ -96,12 +104,14 @@ export function compileEdl(project: Project, value: unknown): Project {
   };
   for (const op of edl.operations) {
     switch (op.type) {
+      case 'sceneCreate': fresh(op.assetId); next=createSceneAsset(next,op.assetId,op.name,op.scene); break;
+      case 'sceneUpdate': next=updateSceneAsset(next,op.assetId,op.scene); break;
       case 'addTrack': fresh(op.trackId); next.tracks.push({ id: op.trackId, name: op.name, kind: op.kind, muted: false, solo: false, locked: false, clips: [] }); break;
       case 'insert': case 'broll': case 'sfx': case 'captions': {
         fresh(op.clip.id); const t = next.tracks.find(t => t.id === op.trackId);
         if (!t || t.locked) throw new Error('Missing or locked track.');
         if ((op.type === 'broll' && t.kind !== 'video') || (op.type === 'sfx' && t.kind !== 'audio') || (op.type === 'captions' && t.kind !== 'caption')) throw new Error('Placement requires matching track kind.');
-        t.clips.push(structuredClone(op.clip)); if (op.clip.effects?.finishing) next.schemaVersion = 6; break;
+        t.clips.push(structuredClone(op.clip)); if (op.clip.effects?.finishing) next.schemaVersion = Math.max(next.schemaVersion, 6) as Project['schemaVersion']; break;
       }
       case 'move': for (const { clip } of targets(op.clipId)) clip.start = op.start; break;
       case 'trim': for (const { clip } of targets(op.clipId)) Object.assign(clip, { start: op.start, sourceIn: op.sourceIn, duration: op.duration }); break;
@@ -132,11 +142,12 @@ export function compileEdl(project: Project, value: unknown): Project {
           if (track.kind === 'caption') throw new Error('Retiming requires media, not captions.');
           const asset = next.assets.find(a => a.id === clip.assetId)!;
           if (asset.kind === 'image') throw new Error('Retiming requires timed media; trim still images instead.');
+          if (asset.kind === 'scene3d' && op.speed!==1) throw new Error('Dynamic 3D export currently requires 1× scene speed.');
           clip.effects ??= { zoom: [], lut: null, duck: [] };
           clip.effects.finishing ??= defaultFinishing();
           clip.effects.finishing.speed = op.speed;
         }
-        next.schemaVersion = 6;
+        next.schemaVersion = Math.max(next.schemaVersion, 6) as Project['schemaVersion'];
         break;
       }
       case 'grade': case 'transform': case 'audioFinish': case 'mask': case 'clearMask': {
@@ -144,7 +155,7 @@ export function compileEdl(project: Project, value: unknown): Project {
         const kind = op.type === 'audioFinish' ? 'audio' : 'video';
         if (track.kind !== kind) throw new Error('Finishing requires the matching track kind.');
         const asset = next.assets.find(a => a.id === clip.assetId)!;
-        const max = asset.kind === 'image' ? 21600 * next.settings.fps : Math.floor(asset.duration! * next.settings.fps);
+        const max = sourceFrameLimit(asset,next.settings.fps);
         clip.effects ??= { zoom: [], lut: null, duck: [] };
         const f = clip.effects.finishing ?? defaultFinishing();
         if (op.type === 'grade') Object.assign(f, { brightness: op.brightness, contrast: op.contrast, saturation: op.saturation, balance: structuredClone(op.balance) });
@@ -154,7 +165,7 @@ export function compileEdl(project: Project, value: unknown): Project {
         if (op.type === 'audioFinish') Object.assign(f, { denoise: op.denoise, level: op.level, role: op.role, autoDuck: op.autoDuck, gain: op.gain });
         validateFinishing(f, kind, max);
         clip.effects.finishing = f;
-        next.schemaVersion = 6;
+        next.schemaVersion = Math.max(next.schemaVersion, 6) as Project['schemaVersion'];
         break;
       }
     }
@@ -167,6 +178,8 @@ export function summarize(edl: Edl, project: Project): string[] {
   const label = (id: string) => { const c = project.tracks.flatMap(t => t.clips).find(c => c.id === id); return `${project.assets.find(a => a.id === c?.assetId)?.name ?? 'New clip'} (${id.slice(0, 8)})`; };
   return edl.operations.map(op => {
     switch (op.type) {
+      case 'sceneCreate': return `Create editable 3D scene “${op.name}” (${op.scene.objects.length} objects, ${op.scene.durationFrames} frames).`;
+      case 'sceneUpdate': return `Update editable 3D scene ${project.assets.find(a=>a.id===op.assetId)?.name??op.assetId} (${op.scene.objects.length} objects, ${op.scene.durationFrames} frames). All references use this scene.`;
       case 'addTrack': return `Add ${op.kind} track “${op.name}”.`;
       case 'insert': case 'broll': case 'sfx': case 'captions': return `${op.type}: place ${project.assets.find(a => a.id === op.clip.assetId)?.name ?? op.clip.assetId} at frame ${op.clip.start}, for ${op.clip.duration} frames.`;
       case 'move': return `Move ${label(op.clipId)} and linked partner to frame ${op.start}.`;

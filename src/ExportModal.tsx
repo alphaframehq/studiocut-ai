@@ -5,6 +5,7 @@ import { getEncoderPreference, getExportUseProxy, getStyleDna, setExportUseProxy
 import { mixerGainsForProject } from './AudioMixer';
 import { activeFaceTracks } from './project';
 import { renderPreflight } from './renderPreflight';
+import { sceneDeliveryError, startSceneAwareExport, activeSceneAssets } from './sceneExport';
 import './finishing.css';
 import { useNativeExportJob, registerNativeExport, cancelNativeExport, type NativeExportJob as Job } from './nativeExportObserver';
 const active = (job: Job | null) => !!job && ['probing', 'rendering', 'validating'].includes(job.state);
@@ -64,6 +65,8 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
   })();
   const faceTrackCount = Object.keys(exportFaceTracks).length;
   const preflight = project ? renderPreflight(project, fps) : null;
+  const sceneCount = project ? activeSceneAssets(project).length : 0;
+  const sceneError = project ? sceneDeliveryError(project,{height,fps,aspect,fill,useProxy}) : null;
   const hasClips = !!preflight?.activeMediaClips;
   function matchCanvas() {
     if (!project) return;
@@ -152,12 +155,14 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
         {preflight && <section aria-label="Render preflight">
           <p>{preflight.activeMediaClips} active media clips · {preflight.limit} decoder budget per range · {preflight.durationSeconds.toFixed(1)} seconds · {preflight.videoClips} picture + {preflight.audioClips} audio entries.</p>
           {preflight.error && <p className="finish-warning" role="alert">{preflight.error}</p>}
+          {sceneError && <p className="finish-warning" role="alert">{sceneError}</p>}
+          {sceneCount>0 && <p role="status">{sceneCount} editable 3D {sceneCount===1?'scene':'scenes'} · frame-indexed local rendering with bounded native streaming; no scene is flattened in the project.</p>}
           {preflight.warning && <p className="finish-warning">{preflight.warning}</p>}
         </section>}
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!project || !isTauri() || !hasClips || preflight?.error || masterError || pending || active(job)) return;
+            if (!project || !isTauri() || !hasClips || preflight?.error || sceneError || masterError || pending || active(job)) return;
             if (!output.toLowerCase().endsWith('.' + container)) {
               setError('Choose a file ending in .' + container);
               return;
@@ -166,11 +171,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
             setError('');
             try {
               registerNativeExport(
-                await invoke<Job>('export_start', {
-                  projectId: project.id,
-                  revision: project.revision,
-                  output,
-                  settings: {
+                await startSceneAwareExport(project, output, {
                     container,
                     height,
                     fps,
@@ -183,7 +184,6 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
                       project.tracks.filter((t) => t.kind === 'audio').map((t) => t.id),
                     ),
                     faceTracks: exportFaceTracks,
-                  },
                 }), project.id,
               );
             } catch (e) {
@@ -363,7 +363,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
               <button
                 className="button primary"
                 type="submit"
-                disabled={!isTauri() || !hasClips || !!preflight?.error || masterError || !output.trim()}
+                disabled={!isTauri() || !hasClips || !!preflight?.error || !!sceneError || masterError || !output.trim()}
               >
                 Start export
               </button>

@@ -90,6 +90,9 @@ fn asset_frames(project: &Project, asset_id: Uuid) -> Option<u64> {
         .iter()
         .find(|a| a.id == asset_id)
         .and_then(|a| {
+            if let Some(scene) = &a.scene3d {
+                return Some(scene.duration_frames as u64);
+            }
             a.duration
                 .map(|d| (d * project.settings.fps as f64).floor() as u64)
         })
@@ -151,6 +154,23 @@ fn source_span(clip: &crate::timeline::Clip, source_in: u32, duration: u32) -> O
 /// earlier operation. Kept operations stay in their original order.
 /// Never panics and never drops a valid operation.
 pub fn qa_validate(project: &Project, edl: &Edl) -> (Vec<Operation>, Vec<QaDrop>) {
+    // A valid ordered plan can reference tracks/assets created earlier in
+    // the same plan. Never drop valid dependencies just because the original
+    // project lacks their newly created IDs.
+    if crate::edl::compile(project, edl).is_ok() {
+        return (edl.operations.clone(), vec![]);
+    }
+    // Scene creation/update can have dependent placement operations and
+    // affect multiple references. Invalid scene plans must be refused by the
+    // authoritative compile, not partially repaired into a different edit.
+    if edl.operations.iter().any(|op| {
+        matches!(
+            op,
+            Operation::SceneCreate { .. } | Operation::SceneUpdate { .. }
+        )
+    }) {
+        return (edl.operations.clone(), vec![]);
+    }
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
     let mut seen: Vec<Value> = Vec::new();
@@ -179,6 +199,7 @@ pub fn qa_validate(project: &Project, edl: &Edl) -> (Vec<Operation>, Vec<QaDrop>
         seen.push(value);
 
         let reason: Option<String> = match op {
+            Operation::SceneCreate { .. } | Operation::SceneUpdate { .. } => None,
             Operation::AddTrack { track_id, .. } => {
                 if track_id.get_version_num() != 4 {
                     Some("New track ID must be a UUID v4".into())
@@ -644,6 +665,7 @@ mod tests {
             channels: Some(2),
             created_at: 0,
             bin: String::new(),
+            scene3d: None,
         }
     }
 

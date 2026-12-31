@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { native, useProject } from './store';
 import type { Scene } from './analysis';
 import { compileEdl, parseEdl, summarize, type Edl, type Operation } from './edl';
@@ -38,8 +38,8 @@ import {
 } from './studioAgent';
 import './director.css';
 import { publishJob, type JobStatus } from './jobRegistry';
-import { CrewFlow, readFlow, readGuidance, writeGuidance, builtInRoleInstructions, type FlowEvent, type Guidance, type AgentRole, type TaskReceipt, type StopReceipt } from './crewFlow';
-import { outboundCatalog, scopedProject, wholeProject, scopeLabel, type ContextScope } from './directorScope';
+import { CrewFlow, readFlow, readGuidance, writeGuidance, builtInRoleInstructions, type FlowEvent, type Guidance, type AgentRole, type TaskReceipt, type StopReceipt, type NativeCrewEvent } from './crewFlow';
+import { outboundCatalog, scopedProject, wholeProject, scopeLabel, validateScopedProposal, type ContextScope } from './directorScope';
 
 import {
   capabilities, modelSupportsVision, readRoutes, writeRoutes, resolveCrew, roleNames,
@@ -632,7 +632,7 @@ export function DirectorPanel() {
     operations.length > 6 &&
     operations.some((op) => ROUGH_OP_TYPES.has(op.type)) &&
     operations.some((op) => !ROUGH_OP_TYPES.has(op.type)) &&
-    !operations.some((op) => ['insert', 'addTrack', 'broll', 'sfx'].includes(op.type));
+    !operations.some((op) => ['insert', 'addTrack', 'broll', 'sfx', 'sceneCreate', 'sceneUpdate'].includes(op.type));
   const stage1Indices = operations.map((_op, i) => i).filter((i) => ROUGH_OP_TYPES.has(operations[i].type));
   const stage2Indices = operations.map((_op, i) => i).filter((i) => !ROUGH_OP_TYPES.has(operations[i].type));
   const allIndices = operations.map((_op, i) => i);
@@ -813,6 +813,10 @@ export function DirectorPanel() {
           throw new Error('Stopped before next pass. No changes applied.');
         const brief=makeBrief(label);
         const crewTask=flow.dispatch(project,previous?.id??null);
+        // Tauri Channel is bound to this one command; native drop terminates it.
+        // Receipt validation remains mandatory even if the push stream is unavailable.
+        let crewEvents:Channel<NativeCrewEvent>|undefined;
+        try { crewEvents=new Channel(event=>flow.observeNative(event)); } catch { /* no native push callback */ }
         active = i;
         setMonitor(rows => rows && transitionMonitor(rows, i, 'Working', 'Waiting for configured model; no edits applied.'));
         setPhase(label);
@@ -825,6 +829,7 @@ export function DirectorPanel() {
           scope,
           instruction: brief,
           crewTask,
+          crewEvents:crewEvents??null,
           consent,
           mode: 'edit',
           previousProposalId: previous?.id ?? null,
@@ -841,9 +846,8 @@ export function DirectorPanel() {
           throw new Error('Timeline changed. No edits applied.');
         compileEdl(project, next.edl);
         if (scope.kind !== 'project') {
-          if (!scoped || next.edl.operations.some(op=>op.type === 'ripple'))
-            throw new Error('Scoped draft would ripple the full timeline.');
-          compileEdl(scoped, next.edl);
+          if (!scoped) throw new Error('Scoped project unavailable.');
+          validateScopedProposal(project,scoped,next.edl);
         }
         if (!next.edl.operations.length)
           throw new Error(label + ' returned no valid edits. Review the previous pass or revise the brief.');
@@ -1265,7 +1269,7 @@ export function DirectorPanel() {
               })}
               {flowEvents.length>0&&<details>
                 <summary>Agent message flow · {flowEvents.length} observed events</summary>
-                <p>Local Tauri request/response acknowledgements and dependency handoffs, not remote socket or provider progress. Replay is read-only and never sends a model request.</p>
+                <p>Observed native Tauri Channel messages, request/response acknowledgements and dependency handoffs, not remote socket or provider progress. Replay is read-only and never sends a model request.</p>
                 <ol aria-label="Agent event journal">{flowEvents.map(event=><li key={event.sequence}>
                   {event.sequence} · {event.kind}{event.role?' · '+event.role:''}
                   {event.taskId?' · task '+event.taskId.slice(0,8):''}
@@ -1720,7 +1724,7 @@ export function DirectorPanel() {
               <details><summary>Exact first-pass brief and optional data</summary>
                 {briefError&&<p role="alert">{briefError}</p>}
                 <pre>{JSON.stringify({brief:briefPreviews[0]?.brief??null, roleBriefs:briefPreviews,
-                  scopeConstraint: scope.kind !== 'project' ? 'Use only assets and clips provided in this scoped catalog. Never ripple globally. Preserve existing clips outside scope.' : null,
+                  scopeConstraint: scope.kind !== 'project' ? 'Use only assets and clips provided in this scoped catalog or freshly created Scene3D assets. Never ripple globally. Preserve clips outside scope and refuse scene updates affecting an excluded reference.' : null,
                   learnedPreferences:learnedForPreview || null,
                   previousDraft: instruction.trim() && priorForPreview?.baseRevision === project.revision ? priorForPreview : null,
                   vision:visionWillSend ? (visionPreview || 'Up to six in-scope frames, extraction may omit failed frames.') : 'No frames',

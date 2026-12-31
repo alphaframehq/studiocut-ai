@@ -2,7 +2,7 @@
 export const stages = ['media', 'director', 'edit', 'finish', 'review', 'deliver'] as const;
 export type Stage = (typeof stages)[number];
 export const panelStage = {
-  analysis: 'edit', proxies: 'media', audio: 'finish', scopes: 'finish',
+  analysis: 'edit', proxies: 'media', audio: 'finish', scopes: 'finish', scene3d: 'finish',
   connections: 'director', mcp: 'director',
 } as const;
 export type Panel = keyof typeof panelStage;

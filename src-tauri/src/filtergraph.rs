@@ -369,7 +369,24 @@ pub fn compile_with_media_root(
     settings: &ExportSettings,
     media_root: Option<&Path>,
 ) -> Result<Compiled, String> {
-    compile_graph(project, settings, media_root, None, true, false)
+    compile_graph(project, settings, media_root, None, true, false, None)
+}
+
+pub(crate) fn compile_with_scene_sources(
+    project: &Project,
+    settings: &ExportSettings,
+    media_root: Option<&Path>,
+    scenes: &crate::scene_frames::SceneSources,
+) -> Result<Compiled, String> {
+    compile_graph(
+        project,
+        settings,
+        media_root,
+        None,
+        true,
+        false,
+        Some(scenes),
+    )
 }
 
 /// Render-only section: preserve silent/black gaps and defer the master limiter
@@ -379,8 +396,17 @@ pub(crate) fn compile_section(
     settings: &ExportSettings,
     media_root: Option<&Path>,
     frames: u32,
+    scenes: &crate::scene_frames::SceneSources,
 ) -> Result<Compiled, String> {
-    compile_graph(project, settings, media_root, Some(frames), false, false)
+    compile_graph(
+        project,
+        settings,
+        media_root,
+        Some(frames),
+        false,
+        false,
+        Some(scenes),
+    )
 }
 
 /// Independent full-length bed audio, no master limiter (applied after mix).
@@ -397,7 +423,15 @@ pub(crate) fn compile_beds(
     {
         return Err("Continuous bed graph must contain only audio".into());
     }
-    compile_graph(project, settings, media_root, Some(frames), false, true)
+    compile_graph(
+        project,
+        settings,
+        media_root,
+        Some(frames),
+        false,
+        true,
+        None,
+    )
 }
 
 fn compile_graph(
@@ -407,6 +441,7 @@ fn compile_graph(
     frames: Option<u32>,
     master: bool,
     audio_only: bool,
+    scenes: Option<&crate::scene_frames::SceneSources>,
 ) -> Result<Compiled, String> {
     project.validate()?;
     settings.validate()?;
@@ -501,16 +536,23 @@ fn compile_graph(
             // falls back to the original media. Without a media root
             // there is no proxy to resolve, so a proxy request fails
             // instead of silently exporting originals.
-            let (source, used_proxy) = match media_root {
-                Some(root) => match crate::proxy::export_source(root, asset, settings.use_proxy)? {
-                    crate::proxy::ExportSource::Original(path) => (path, false),
-                    crate::proxy::ExportSource::Proxy(path) => (path, true),
-                },
-                None => {
-                    if settings.use_proxy {
-                        return Err("Proxy export needs the media cache location".into());
+            let scene = asset.kind == "scene3d";
+            let (source, used_proxy) = if scene {
+                (scenes.and_then(|s|s.get(&asset.id)).cloned().ok_or("3D scene frame lease missing; render directly from the live scene engine before export")?,false)
+            } else {
+                match media_root {
+                    Some(root) => {
+                        match crate::proxy::export_source(root, asset, settings.use_proxy)? {
+                            crate::proxy::ExportSource::Original(path) => (path, false),
+                            crate::proxy::ExportSource::Proxy(path) => (path, true),
+                        }
                     }
-                    (std::path::PathBuf::from(&asset.source_path), false)
+                    None => {
+                        if settings.use_proxy {
+                            return Err("Proxy export needs the media cache location".into());
+                        }
+                        (std::path::PathBuf::from(&asset.source_path), false)
+                    }
                 }
             };
             let source = std::fs::canonicalize(&source)
@@ -546,7 +588,20 @@ fn compile_graph(
                 } else {
                     format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2")
                 };
-                let mut chain = format!("[{input}:{stream}]trim=start={}:duration={},setpts=(PTS-STARTPTS)/{},fps={r},scale={canvas_w}:{canvas_h}:force_original_aspect_ratio=decrease,pad={canvas_w}:{canvas_h}:(ow-iw)/2:(oh-ih)/2,{fit},setsar=1",number(if asset.kind == "image" {0.0} else {clip.source_in as f64/fps}),number(length*f.speed),number(f.speed));
+                let mut chain = if scene {
+                    // Scene cache is exact project-canvas BGRA at project fps.
+                    // Separate alpha before legacy color filters (some convert
+                    // to opaque YUV/RGB). Source indices are exact frame counts.
+                    nodes.push(format!("[{input}:{stream}]trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS,split[sceneColor{input}][sceneAlpha{input}]",clip.source_in,clip.source_in+clip.duration));
+                    format!("[sceneColor{input}]format=yuv420p")
+                } else {
+                    format!("[{input}:{stream}]trim=start={}:duration={},setpts=(PTS-STARTPTS)/{},fps={r},scale={canvas_w}:{canvas_h}:force_original_aspect_ratio=decrease,pad={canvas_w}:{canvas_h}:(ow-iw)/2:(oh-ih)/2,{fit},setsar=1",number(if asset.kind == "image" {0.0} else {clip.source_in as f64/fps}),number(length*f.speed),number(f.speed))
+                };
+                let mut alpha = if scene {
+                    format!("[sceneAlpha{input}]alphaextract,format=gray")
+                } else {
+                    String::new()
+                };
                 if let Some(cube) = &f.cube {
                     finishing::validate_cube(cube)?;
                     let name = format!("lut{input}.cube");
@@ -600,7 +655,18 @@ fn compile_graph(
                         &time,
                         0.5,
                     );
-                    chain.push_str(&format!(",scale=w='trunc({w}*({z})/2)*2':h='trunc({h}*({z})/2)*2':eval=frame,crop={w}:{h}:x='(iw-ow)*({x})':y='(ih-oh)*({y})'"));
+                    let zoom=format!(",scale=w='trunc({w}*({z})/2)*2':h='trunc({h}*({z})/2)*2':eval=frame,crop={w}:{h}:x='(iw-ow)*({x})':y='(ih-oh)*({y})'");
+                    chain.push_str(&zoom);
+                    if scene {
+                        alpha.push_str(&zoom);
+                    }
+                }
+                if scene {
+                    nodes.push(format!("{chain},format=yuv420p[sceneGraded{input}]"));
+                    nodes.push(format!("{alpha}[sceneMatte{input}]"));
+                    chain = format!(
+                        "[sceneGraded{input}][sceneMatte{input}]alphamerge,format=yuva420p"
+                    );
                 }
                 let keys =
                     |get: fn(&crate::finishing::TransformKey) -> f64, clock: &str, default: f64| {
@@ -623,7 +689,8 @@ fn compile_graph(
                     // geq needs constant-sized input; generate alpha before
                     // animated scale. The mask therefore follows the existing
                     // clip transforms without changing its source-frame keys.
-                    chain.push_str(&format!(",format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='255*({opacity})*({mask})'"));
+                    let original_alpha = if scene { "alpha(X,Y)" } else { "255" };
+                    chain.push_str(&format!(",format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='{original_alpha}*({opacity})*({mask})'"));
                     if !f.transforms.is_empty() {
                         let scale = keys(|k| k.scale, &time, 1.0);
                         chain.push_str(&format!(",scale=w='max(2,trunc({w}*({scale})/2)*2)':h='max(2,trunc({h}*({scale})/2)*2)':eval=frame"));
@@ -818,6 +885,7 @@ mod tests {
             channels: Some(2),
             created_at: 0,
             bin: String::new(),
+            scene3d: None,
         };
         let mut project = crate::create_project("Mixer gain".into(), 1920, 1080, 30).unwrap();
         project.schema_version = 6;
@@ -875,6 +943,7 @@ mod tests {
             channels: None,
             created_at: 0,
             bin: String::new(),
+            scene3d: None,
         };
         let mut project = crate::create_project("Proxy export".into(), 1920, 1080, 30).unwrap();
         project.schema_version = 6;

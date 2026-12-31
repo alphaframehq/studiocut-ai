@@ -38,8 +38,10 @@ impl FaceTrack {
             && clip.source_in == self.source_in
             && clip.duration == self.duration
             && clip.speed() == self.speed
+            && !crate::media::is_scene_source_path(&self.source_path)
             && project.assets.iter().any(|asset| {
-                asset.id == self.asset_id
+                !asset.is_scene_source()
+                    && asset.id == self.asset_id
                     && asset.source_path == self.source_path
                     && asset.modified_ns == self.source_modified_ns
                     && asset.size_bytes == self.source_size_bytes
@@ -50,6 +52,7 @@ impl FaceTrack {
             && self.asset_id.get_version_num() == 4
             && !self.source_path.is_empty()
             && !self.source_path.contains('\0')
+            && !crate::media::is_scene_source_path(&self.source_path)
             && self.source_modified_ns.parse::<u128>().is_ok()
             && self.source_size_bytes > 0
             && self.source_size_bytes <= 9_007_199_254_740_991
@@ -96,11 +99,44 @@ impl RenderSettings {
         Ok(())
     }
 
+    /// Loaded and new project records cannot target a procedural source,
+    /// even if the supplied fingerprint is disguised as file metadata.
+    /// Orphaned file-media decisions remain valid/inert as before.
+    pub fn validate_for_project(&self, project: &Project) -> Result<(), String> {
+        if self
+            .face_tracks
+            .values()
+            .any(|plan| crate::media::is_scene_source_path(&plan.source_path))
+        {
+            return Err("Face tracking is unavailable for embedded Scene3D sources.".into());
+        }
+        self.validate(project.settings.fps)?;
+        let scene_ids: std::collections::HashSet<_> = project
+            .assets
+            .iter()
+            .filter(|asset| asset.is_scene_source())
+            .map(|asset| asset.id)
+            .collect();
+        let scene_clip_ids: std::collections::HashSet<_> = project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .filter(|clip| scene_ids.contains(&clip.asset_id))
+            .map(|clip| clip.id)
+            .collect();
+        if self.face_tracks.iter().any(|(clip_id, plan)| {
+            scene_ids.contains(&plan.asset_id) || scene_clip_ids.contains(clip_id)
+        }) {
+            return Err("Face tracking is unavailable for embedded Scene3D sources.".into());
+        }
+        Ok(())
+    }
+
     /// New decisions must refer to the current unlocked clip/track. Older
     /// entries may be orphaned after an edit; they remain inert and restore
     /// safely on undo only if the original source timing and fingerprint match.
     pub fn validate_change(&self, project: &Project) -> Result<(), String> {
-        self.validate(project.settings.fps)?;
+        self.validate_for_project(project)?;
         let previous = &project.render_settings;
         for (id, gain) in &self.track_gains {
             if previous.track_gains.get(id) != Some(gain)

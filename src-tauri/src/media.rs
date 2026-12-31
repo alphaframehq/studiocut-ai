@@ -39,9 +39,31 @@ pub struct Asset {
     /// reimport/relink resets it to "" (Unsorted).
     #[serde(default)]
     pub bin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene3d: Option<crate::scene3d::Scene3D>,
 }
 
+/// Reserved virtual source URI. Case variants cannot masquerade as file paths.
+pub fn is_scene_source_path(path: &str) -> bool {
+    path.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("scene3d:"))
+}
 impl Asset {
+    /// Guard direct helper callers as well as the validated project path.
+    pub fn is_scene_source(&self) -> bool {
+        self.kind == "scene3d" || self.scene3d.is_some() || is_scene_source_path(&self.source_path)
+    }
+    /// Source length in project-rate frames. Procedural scenes use their
+    /// exact authored integer duration, never a lossy seconds round-trip.
+    pub fn source_frame_limit(&self, fps: u32) -> u32 {
+        if let Some(scene) = &self.scene3d {
+            scene.duration_frames
+        } else if self.kind == "image" {
+            21600 * fps
+        } else {
+            (self.duration.unwrap_or(0.0) * f64::from(fps)).floor() as u32
+        }
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.id.get_version_num() != 4
             || self.source_path.is_empty()
@@ -51,7 +73,7 @@ impl Asset {
             || self.size_bytes > 9_007_199_254_740_991
             || self.created_at > 9_007_199_254_740_991
             || self.modified_ns.parse::<u128>().is_err()
-            || !["video", "audio", "image"].contains(&self.kind.as_str())
+            || !["video", "audio", "image", "scene3d"].contains(&self.kind.as_str())
             || (self.video_stream.is_none() && self.audio_stream.is_none())
             || (self.kind == "audio" && self.audio_stream.is_none())
             || (self.kind != "audio"
@@ -68,6 +90,32 @@ impl Asset {
                 .any(|v| *v == Some(0))
         {
             return Err("Invalid media metadata (maximum duration: 6 hours)".into());
+        }
+        if self.kind == "scene3d" {
+            let scene = self
+                .scene3d
+                .as_ref()
+                .ok_or("Scene3D asset must embed its scene")?;
+            scene.validate()?;
+            if !crate::scene3d::valid_uuid(self.id)
+                || !crate::scene3d::valid_name(&self.name, 120)
+                || self.source_path != format!("scene3d:{}", self.id)
+                || self.modified_ns != "0"
+                || self.size_bytes != 1
+                || self.video_stream != Some(0)
+                || self.audio_stream.is_some()
+                || self.video_codec.is_some()
+                || self.audio_codec.is_some()
+                || self.sample_rate.is_some()
+                || self.channels.is_some()
+                || self.width.is_none()
+                || self.height.is_none()
+                || self.fps.is_none()
+            {
+                return Err("Invalid virtual Scene3D media metadata".into());
+            }
+        } else if self.is_scene_source() {
+            return Err("Scene3D sources cannot masquerade as file media".into());
         }
         Ok(())
     }
@@ -306,6 +354,9 @@ pub(crate) fn run_text(
 }
 
 pub fn verified_source(asset: &Asset) -> Result<std::path::PathBuf, String> {
+    if asset.is_scene_source() {
+        return Err("Scene3D is an embedded procedural source, not a media file.".into());
+    }
     let path = std::path::PathBuf::from(&asset.source_path);
     let (size, modified) = fingerprint(&path)?;
     if size != asset.size_bytes || modified != asset.modified_ns {
@@ -391,6 +442,9 @@ fn fingerprint(path: &Path) -> Result<(u64, String), String> {
 }
 
 pub fn import_media(root: &Path, source: &Path) -> Result<Asset, String> {
+    if source.to_str().is_some_and(is_scene_source_path) {
+        return Err("Use the Scene3D editor to create procedural sources.".into());
+    }
     let source = source.canonicalize().map_err(|e| e.to_string())?;
     let path = source.to_str().ok_or("Media paths must be valid Unicode")?;
     let (size, modified) = fingerprint(&source)?;
@@ -476,6 +530,7 @@ pub fn import_media(root: &Path, source: &Path) -> Result<Asset, String> {
                 .map_err(|e| e.to_string())?
                 .as_millis() as u64,
             bin: String::new(),
+            scene3d: None,
         };
         asset.validate()?;
         asset
@@ -629,6 +684,7 @@ fn read_asset(row: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         channels: row.get(15)?,
         created_at: row.get(16)?,
         bin: String::new(),
+        scene3d: None,
     })
 }
 
@@ -640,6 +696,11 @@ pub struct Preview {
 }
 
 pub fn media_preview(root: &Path, asset: &Asset) -> Result<Preview, String> {
+    if asset.is_scene_source() {
+        return Err(
+            "Scene3D preview uses the scene renderer, not the file thumbnail cache.".into(),
+        );
+    }
     let cache = root.join(asset.id.to_string());
     let thumbnail = if asset.video_stream.is_some() {
         Some(

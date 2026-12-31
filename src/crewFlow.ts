@@ -9,19 +9,20 @@ export type TaskEnvelope = RunIdentity & {
 };
 export type TaskReceipt = { task: TaskEnvelope; proposalId: string; stopAfterTask: boolean };
 export type StopReceipt = { run: RunIdentity; accepted: boolean; inFlight: boolean };
-export type FlowKind = 'queued' | 'dispatch' | 'acknowledged' | 'handoff' | 'stop-requested' | 'stop-acknowledged' | 'failed' | 'cancelled' | 'completed';
+export type NativeCrewEvent={task:TaskEnvelope;phase:'admitted'|'result-ready'|'failed';ordinal:number};
+export type FlowKind = 'native-admitted' | 'native-result-ready' | 'native-failed' | 'queued' | 'dispatch' | 'acknowledged' | 'handoff' | 'stop-requested' | 'stop-acknowledged' | 'failed' | 'cancelled' | 'completed';
 export type FlowEvent = RunIdentity & {
   sequence: number; kind: FlowKind; taskId: string | null; role: AgentRole | null;
   dependency: string | null; at: number;
 };
-const kinds: FlowKind[] = ['queued','dispatch','acknowledged','handoff','stop-requested','stop-acknowledged','failed','cancelled','completed'];
+const kinds: FlowKind[] = ['native-admitted','native-result-ready','native-failed','queued','dispatch','acknowledged','handoff','stop-requested','stop-acknowledged','failed','cancelled','completed'];
 const roles: AgentRole[] = ['Director','Picture editor','Sound & color','Continuity editor'];
 const utf8 = new TextEncoder();
 const MAX_EVENTS = 32;
 const eventKey = (project: string) => 'studiocut.crew.flow.' + project;
 const uuid = (s: unknown): s is string => typeof s === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
-const sameRun = (a: RunIdentity, b: RunIdentity) =>
-  a.runId === b.runId && a.projectId === b.projectId && a.revision === b.revision;
+const sameRun = (a: RunIdentity | null | undefined, b: RunIdentity | null | undefined) =>
+  !!a && !!b && a.runId === b.runId && a.projectId === b.projectId && a.revision === b.revision;
 function sameTask(a: TaskEnvelope,b: TaskEnvelope) {
   return a && sameRun(a,b) && a.taskId===b.taskId && a.sequence===b.sequence && a.total===b.total &&
     a.role===b.role && a.dependsOnTaskId===b.dependsOnTaskId && a.previousProposalId===b.previousProposalId;
@@ -42,8 +43,38 @@ export function readFlow(project: Project): FlowEvent[] {
       !sameRun(first,r) || r.sequence!==i+1 || !kinds.includes(r.kind) ||
       (r.role!==null && !roles.includes(r.role)) || (r.taskId!==null && !uuid(r.taskId)) ||
       (r.dependency!==null && !uuid(r.dependency)) || !Number.isSafeInteger(r.at) || r.at<0)) return [];
+    if(!validReplay(rows)) return [];
     return rows;
   } catch { return []; }
+}
+
+function validReplay(rows:FlowEvent[]):boolean {
+  const first=rows[0];
+  if(first.taskId!==null||first.role!==null||first.dependency!==null) return false;
+  let pending:FlowEvent|null=null,last:FlowEvent|null=null,acked=false,stopped=false,stopAck=false,terminal=false;
+  let nativePhase=0;
+  const used=new Set<string>();
+  const same=(r:FlowEvent,p:FlowEvent|null)=>!!p&&r.taskId===p.taskId&&r.role===p.role&&r.dependency===p.dependency;
+  for(const r of rows.slice(1)){
+    if(terminal||r.kind==='queued')return false;
+    switch(r.kind){
+      case 'dispatch': {
+        const expected=last?last.role==='Picture editor'?'Sound & color':last.role==='Sound & color'?'Continuity editor':null:r.role;
+        if(stopped||pending||!r.taskId||used.has(r.taskId)||!r.role||r.role!==expected||
+          (!last&&!['Director','Picture editor'].includes(r.role))||r.dependency!==(last?.taskId??null))return false;
+        used.add(r.taskId);pending=r;acked=false;nativePhase=0;break;
+      }
+      case 'native-admitted': if(!same(r,pending)||nativePhase!==0||acked)return false;nativePhase=1;break;
+      case 'native-result-ready': case 'native-failed': if(!same(r,pending)||nativePhase===2||acked)return false;nativePhase=2;break;
+      case 'acknowledged': if(!same(r,pending)||acked)return false;acked=true;break;
+      case 'handoff': if(!same(r,pending)||!acked)return false;last=pending;pending=null;break;
+      case 'stop-requested': if(stopped)return false;stopped=true;break;
+      case 'stop-acknowledged': if(!stopped||stopAck)return false;stopAck=true;break;
+      case 'completed': if(pending||stopped||!last||!['Director','Continuity editor'].includes(last.role??''))return false;terminal=true;break;
+      case 'cancelled': case 'failed': terminal=true;break;
+    }
+  }
+  return true;
 }
 function writeFlow(id:string, rows:FlowEvent[]) {
   try { localStorage.setItem(eventKey(id),JSON.stringify(rows)); } catch { /* in-session history remains */ }
@@ -56,6 +87,7 @@ export class CrewFlow {
   private last:TaskReceipt|null=null;
   private stopRequested=false;
   private terminal=false;
+  private lastNativeOrdinal=0;
   constructor(project:Pick<Project,'id'|'revision'>, private readonly workflow:AgentRole[],
     private readonly notify:(events:FlowEvent[])=>void, private readonly now=()=>Date.now()) {
     if (!(workflow.length===1&&workflow[0]==='Director') &&
@@ -81,6 +113,16 @@ export class CrewFlow {
     this.pending=task;
     this.append('dispatch',task);
     return task;
+  }
+  /** A real per-request Tauri Channel push. Ignore stale, reordered or duplicate
+   * payloads; result-ready alone never authorizes the next dispatch. */
+  observeNative(event:NativeCrewEvent) {
+    if(this.terminal||!this.pending||!event||!sameTask(event.task,this.pending)||
+      !['admitted','result-ready','failed'].includes(event.phase)||
+      event.ordinal!==this.pending.sequence*2-(event.phase==='admitted'?1:0)||
+      event.ordinal<=this.lastNativeOrdinal)return;
+    this.lastNativeOrdinal=event.ordinal;
+    this.append(event.phase==='admitted'?'native-admitted':event.phase==='result-ready'?'native-result-ready':'native-failed',this.pending);
   }
   acknowledge(receipt:TaskReceipt|undefined,proposalId:string,current:Pick<Project,'id'|'revision'>) {
     if(this.terminal||!this.pending||!receipt||!sameTask(receipt.task,this.pending)||
@@ -120,7 +162,7 @@ export type Guidance={project:string;roles:Partial<Record<AgentRole,string>>};
 export const emptyGuidance=():Guidance=>({project:'',roles:{}});
 const guidanceKey=(id:string)=>'studiocut.crew.guidance.'+id;
 export function validateGuidance(text:string) {
-  if(typeof text!=='string'||utf8.encode(text).length>600||/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text))
+  if(typeof text!=='string'||utf8.encode(text).length>600||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(text))
     throw new Error('Custom guidance must be at most 600 UTF-8 bytes, without control characters.');
   return text.trim();
 }

@@ -14,6 +14,7 @@ export function FinishingPanel() {
   const [thumbBusy, setThumbBusy] = useState(false);
   const track = project?.tracks.find(t => t.clips.some(c => c.id === selected));
   const clip = track?.clips.find(c => c.id === selected);
+  const scene=project?.assets.find(a=>a.id===clip?.assetId&&a.kind==='scene3d')?.scene3d;
   const f = clip?.effects?.finishing ?? defaultFinishing();
   async function grabThumbnail() {
     if (!project || !clip || track?.kind !== 'video') return;
@@ -21,14 +22,19 @@ export function FinishingPanel() {
     setError(''); setThumbBusy(true);
     try {
       const atSeconds = (frame - clip.start) / project.settings.fps;
-      setThumbnail(await invoke<string>('extract_thumbnail', { projectId: project.id, revision: project.revision, clipId: clip.id, atSeconds }));
+      if(scene){
+        const {SceneRenderer}=await import('./sceneRenderer');
+        const renderer=new SceneRenderer(scene);
+        try{setThumbnail('data:image/png;base64,'+renderer.renderFramePng(clip.sourceIn+(frame-clip.start)*f.speed,project.settings.width,project.settings.height));}
+        finally{renderer.dispose();}
+      }else setThumbnail(await invoke<string>('extract_thumbnail', { projectId: project.id, revision: project.revision, clipId: clip.id, atSeconds }));
     } catch (e) { setError(String(e)); } finally { setThumbBusy(false); }
   }
   async function apply(patch: Partial<Finishing>, lut?: Lut | null) {
     if (!project || !clip || !track) return;
     setError('');
     try {
-      const next = structuredClone(project); next.schemaVersion = 6;
+      const next = structuredClone(project); next.schemaVersion = Math.max(next.schemaVersion, 6) as typeof next.schemaVersion;
       for (const t of next.tracks) for (const c of t.clips) {
         const linkedSpeed = patch.speed !== undefined && clip.linkId !== null && clip.linkId === c.linkId;
         if (c.id !== clip.id && !linkedSpeed) continue;
@@ -45,8 +51,7 @@ export function FinishingPanel() {
   return <section className="finishing-panel" aria-label="Color and audio inspector"><header><strong>Color / Audio</strong><span>EXPORT FINISHING</span></header>
     <p className="finish-note">Preview approximates speed, gain and basic grading. Use export to check the final picture and audio.</p>
     {!clip || !track || track.kind === 'caption' ? <p>Select a video or audio clip in the timeline to finish it.</p> : <fieldset disabled={busy || track.locked}><legend>{track.name} · selected clip</legend>
-      {number('Speed (linked A/V)', 'speed', .25, 4, .25)}
-      <small>Duration stays fixed; speed changes source consumption. Trim first to leave enough source media.</small>
+      {scene?<small>3D scenes use project-rate 1× playback in this delivery workflow. Change the scene's animation keyframes to adjust motion.</small>:<>{number('Speed (linked A/V)', 'speed', .25, 4, .25)}<small>Duration stays fixed; speed changes source consumption. Trim first to leave enough source media.</small></>}
       {track.kind === 'video' ? <>
         <div className="finish-grid">{number('Brightness', 'brightness', -1, 1)}{number('Contrast', 'contrast', 0, 2)}{number('Saturation', 'saturation', 0, 3)}</div>
         <div className="finish-grid">{['Red balance', 'Green balance', 'Blue balance'].map((label, i) => <label key={label}>{label}<input type="number" min={-1} max={1} step={.05} key={`${clip.id}-${f.balance[i]}`} defaultValue={f.balance[i]} onBlur={e => { const balance = [...f.balance] as Finishing['balance']; balance[i] = Number(e.target.value); if (balance[i] !== f.balance[i]) void apply({ balance }); }} /></label>)}</div>
@@ -70,7 +75,7 @@ export function FinishingPanel() {
         <small>Auto-ducking listens to unmuted Voice tracks. No Voice track means no ducking.</small>
       </>}
     </fieldset>}
-    {clip && track?.kind === 'video' && <div className="thumbnail-box"><button className="button secondary" disabled={!isTauri() || busy || thumbBusy} onClick={() => void grabThumbnail()}>{thumbBusy ? 'Grabbing frame…' : 'Grab thumbnail at playhead'}</button>{thumbnail && <><img src={thumbnail} alt="Thumbnail frame at the playhead" /><a className="button secondary" href={thumbnail} download={`${project?.name ?? 'thumbnail'}-thumb.png`}>Download PNG</a></>}<small>Pure frame grab — no grade or captions applied.</small></div>}
+    {clip && track?.kind === 'video' && <div className="thumbnail-box"><button className="button secondary" disabled={(!scene&&!isTauri()) || busy || thumbBusy} onClick={() => void grabThumbnail()}>{thumbBusy ? 'Grabbing frame…' : 'Grab thumbnail at playhead'}</button>{thumbnail && <><img src={thumbnail} alt="Thumbnail frame at the playhead" /><a className="button secondary" href={thumbnail} download={`${project?.name ?? 'thumbnail'}-thumb.png`}>Download PNG</a></>}<small>Pure frame grab — no grade or captions applied.</small></div>}
     {error && <p role="alert" className="error">{error}</p>}
   </section>;
 }

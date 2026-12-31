@@ -41,6 +41,7 @@ async function native(page: Page) {
     w.sent = [];
     w.__TAURI_INTERNALS__ = {
       convertFileSrc: () => '',
+      transformCallback: () => 1, unregisterCallback: () => {},
       invoke: async (cmd: string, args: any) => {
         w.calls.push({ cmd, args });
         if (cmd === 'open_project') return { project: structuredClone(p), path: '/test.studiocut' };
@@ -93,8 +94,10 @@ async function native(page: Page) {
         if (cmd === 'crew_stop') return {run:args.run,accepted:true,inFlight:true};
         if (cmd === 'director_propose') {
           const n = w.calls.filter((v: any) => v.cmd === cmd).length;
+          if(args.crewTask)args.crewEvents?.onmessage?.({task:args.crewTask,phase:'admitted',ordinal:args.crewTask.sequence*2-1});
           if (w.holdAt === n) await new Promise<void>(resolve => { w.releasePass = resolve; });
           if (w.failAt === n) throw new Error(w.failureMessage || 'Simulated failure');
+          if(args.crewTask)args.crewEvents?.onmessage?.({task:args.crewTask,phase:'result-ready',ordinal:args.crewTask.sequence*2});
           return {
             id: 'pass' + n,
             ...(args.crewTask ? {crewReceipt:{task:w.badReceiptAt===n?{...args.crewTask,revision:args.crewTask.revision+1}:args.crewTask,proposalId:'pass'+n,stopAfterTask:false}} : {}),
@@ -419,6 +422,8 @@ test('native task envelopes bind roles, exact dependency and opt-in custom guida
   await expect(journal).toContainText('completed');
   await expect(journal.getByRole('listitem').filter({hasText:'acknowledged'})).toHaveCount(3);
   await expect(journal.getByRole('listitem').filter({hasText:'handoff'})).toHaveCount(3);
+  await expect(journal.getByRole('listitem').filter({hasText:'native-admitted'})).toHaveCount(3);
+  await expect(journal.getByRole('listitem').filter({hasText:'native-result-ready'})).toHaveCount(3);
 });
 
 test('crew journal refuses mismatched receipts and never replay-dispatches',async()=>{
@@ -446,6 +451,9 @@ test('crew journal refuses mismatched receipts and never replay-dispatches',asyn
     expect(records.map(r=>r.kind)).toEqual(['queued','dispatch','acknowledged','handoff','dispatch','stop-requested','stop-acknowledged','acknowledged','handoff','cancelled']);
     expect(readFlow(p)).toEqual(records);
     expect(readFlow({...p,revision:p.revision+1})).toEqual([]);
+    const altered=structuredClone(records);altered[2].kind='handoff';
+    map.set('studiocut.crew.flow.'+p.id,JSON.stringify(altered));
+    expect(readFlow(p)).toEqual([]);
     const guidance={...emptyGuidance(),project:'Private project note'};
     expect(guidanceFor('Director',guidance,'Private session note',false)).not.toHaveProperty('project');
     expect(()=>guidanceFor('Director',guidance,'x'.repeat(601),true)).toThrow(/600 UTF-8 bytes/);
@@ -468,4 +476,42 @@ test('mismatched native task receipt fails closed before next provider pass',asy
   expect(count).toBe(2);
   await button(page,'Review saved crew draft').click();
   await expect(page.getByRole('heading',{name:'Pass 1'})).toBeVisible();
+});
+
+test('scene source catalog and exact assembly respect scope and shared-reference protection', async()=>{
+  const {createSceneAsset}=await import('../src/project');
+  const {defaultScene3D}=await import('../src/scene3d');
+  const {outboundCatalog,scopedProject,validateScopedProposal}=await import('../src/directorScope');
+  const {assemble}=await import('../src/studioAgent');
+  const {compileEdl}=await import('../src/edl');
+  const base=project as import('../src/project').Project;
+  const asset=crypto.randomUUID(),other=crypto.randomUUID(),id=crypto.randomUUID();
+  const scene=defaultScene3D(31);
+  let p=createSceneAsset(base,asset,'Selected procedural',scene);
+  p=createSceneAsset(p,other,'Unrelated procedural',defaultScene3D(12));
+  p={...p,tracks:[{id:crypto.randomUUID(),name:'3D',kind:'video',muted:false,solo:false,locked:false,clips:[
+    {id,assetId:asset,start:0,sourceIn:0,duration:31,linkId:null},
+    {id:crypto.randomUUID(),assetId:asset,start:31,sourceIn:0,duration:31,linkId:null},
+    {id:crypto.randomUUID(),assetId:other,start:62,sourceIn:0,duration:12,linkId:null},
+  ]}]};
+  const scope={kind:'clip',clipId:id} as const;
+  const catalog=outboundCatalog(p,scope);
+  expect(catalog.data.assets.map(a=>a.id)).toEqual([asset]);
+  expect(catalog.data.assets[0].frames).toBe(31);
+  expect(catalog.data.assets[0].scene3d).toEqual(scene);
+  expect(JSON.stringify(catalog.data)).not.toContain('scene3d:');
+  const draft=assemble(p,scope);
+  const placements=draft.operations.filter(op=>op.type==='insert');
+  expect(placements).toHaveLength(1);
+  if(placements[0].type==='insert')expect(placements[0].clip.duration).toBe(31);
+  const update:import('../src/edl').Edl={version:1,projectId:p.id,baseRevision:p.revision,summary:'Change background',operations:[{type:'sceneUpdate',assetId:asset,scene:{...scene,background:'#112233'}}]};
+  expect(()=>compileEdl(p,update)).not.toThrow();
+  expect(()=>validateScopedProposal(p,scopedProject(p,scope),update)).toThrow(/outside the selected scope/);
+  const created=crypto.randomUUID(),track=crypto.randomUUID();
+  const newScene:import('../src/edl').Edl={version:1,projectId:p.id,baseRevision:p.revision,summary:'Add 3D picture',operations:[
+    {type:'sceneCreate',assetId:created,name:'New scene',scene},
+    {type:'addTrack',trackId:track,name:'New 3D',kind:'video'},
+    {type:'insert',trackId:track,clip:{id:crypto.randomUUID(),assetId:created,start:0,sourceIn:0,duration:31,linkId:null}},
+  ]};
+  expect(()=>validateScopedProposal(p,scopedProject(p,scope),newScene)).not.toThrow();
 });

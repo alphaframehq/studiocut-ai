@@ -193,6 +193,111 @@ try {
     evidence: 'debug native WebView2 + real Tauri IPC; OS dialogs were bypassed only by native path commands',
   }, null, 2));
   console.log('Native WebView2 qualification passed: import/analysis/edit/save/reopen/render.');
+
+  // Second delivery exercises the dynamic 3D scene in the same real editor.
+  // Generate a moving object in the inspector over the existing picture,
+  // save/reopen without flattening it, and compare composited native output
+  // to the baseline output above at corresponding source frames.
+  const sceneOutput = path.join(root, 'scene-master.mp4');
+  await page.getByRole('button', { name: 'Close export', exact: true }).click();
+  await page.getByRole('link', { name: 'Finish', exact: true }).click();
+  await page.getByRole('link', { name: '3D Scene', exact: true }).click();
+  const inspector = page.getByRole('region', { name: '3D scene inspector' });
+  await expect(inspector).toBeVisible();
+  await inspector.getByLabel('Scene name', { exact: true }).fill('Native dynamic scene');
+  await inspector.getByLabel('Scene duration (frames)', { exact: true }).fill('12');
+  await inspector.getByLabel('Primitive').selectOption('box');
+  await inspector.getByLabel('Object color').fill('#ff2610');
+  await expect(inspector.getByLabel('Transparent background')).toBeChecked();
+  await inspector.getByLabel('Scene source frame', { exact: true }).fill('11');
+  await expect(inspector.getByLabel('Scene source frame')).toHaveValue('11');
+  await inspector.getByRole('button', { name: 'Add key at source frame', exact: true }).click();
+  await inspector.getByLabel('Position X', { exact: true }).fill('2.5');
+  await inspector.getByRole('button', { name: 'Create 3D scene', exact: true }).click();
+  await expect(inspector.getByText('Scene created.', { exact: false })).toBeVisible({ timeout: 30000 });
+  await page.getByLabel('Playhead frame').fill('0');
+  await inspector.getByRole('button', { name: 'Place scene at playhead', exact: true }).click();
+  await expect(page.locator('.timeline-clip')).toHaveCount(3);
+  // Newly placed picture layers may start below an existing track. Use the
+  // visible layer-order control so this test really composites over the cut.
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.locator('.file-title')).toContainText('Saved', { timeout: 30000 });
+  let sceneSaved = JSON.parse(await fs.readFile(projectPath, 'utf8'));
+  const sceneAsset = sceneSaved.assets.find(a => a.kind === 'scene3d');
+  assert(sceneAsset?.scene3d && sceneAsset.sourcePath.startsWith('scene3d:'), '3D scene must remain an editable virtual source');
+  assert.equal(sceneAsset.scene3d.durationFrames, 12);
+  assert.equal(sceneAsset.scene3d.objects[0].keyframes[0].frame, 11);
+  const sceneTrack = sceneSaved.tracks.find(t => t.clips.some(c => c.assetId === sceneAsset.id));
+  assert(sceneTrack);
+  if (sceneSaved.tracks.find(t => t.kind === 'video').id !== sceneTrack.id) {
+    await page.getByRole('button', { name: `Raise ${sceneTrack.name}`, exact: true }).click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.locator('.file-title')).toContainText('Saved', { timeout: 30000 });
+    sceneSaved = await until(async () => {
+      const candidate=JSON.parse(await fs.readFile(projectPath,'utf8'));
+      return candidate.tracks.find(t=>t.kind==='video').id===sceneTrack.id?candidate:null;
+    }, 30000, 'saved 3D layer order');
+  }
+  await expect(page.getByLabel('Live 3D layer Native dynamic scene')).toBeVisible();
+  await page.screenshot({ path: path.join(outputArtifacts, 'native-3d-editor.png') });
+  await page.getByRole('button', { name: 'Close project session' }).click();
+  await expect(page).toHaveURL(/#\/projects$/);
+  await recentButton().click();
+  await expect(page.locator('.timeline-clip')).toHaveCount(3);
+  await page.getByLabel('Playhead frame').fill('0');
+  await expect(page.getByLabel('Live 3D layer Native dynamic scene')).toBeVisible();
+  await page.getByRole('button', { name: 'Export', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Export your cut' })).toBeVisible();
+  await page.getByLabel('Encoder', { exact: true }).selectOption('libx264');
+  await page.getByLabel('Absolute output path', { exact: true }).fill(sceneOutput);
+  await page.getByRole('button', { name: 'Start export', exact: true }).click();
+  const sceneFinal = await until(async () => {
+    const snapshot=await invoke('export_status',{id:null,after:null});
+    if(snapshot && snapshot.id!==final.id && ['completed','failed','cancelled'].includes(snapshot.state)) return snapshot;
+    // Fail immediately if preparation failed before native export started.
+    const alert = await page.locator('.export-dialog [role="alert"]').first().textContent({ timeout: 500 }).catch(()=>null);
+    if(alert?.trim()) throw new Error(alert);
+    return null;
+  }, 180000, '3D scene export completion');
+  assert.equal(sceneFinal.state,'completed',JSON.stringify(sceneFinal));
+  assert.equal(path.normalize(sceneFinal.output),path.normalize(sceneOutput));
+  const sceneProbe = JSON.parse(run(process.env.FFPROBE_PATH, [
+    '-v','error','-count_frames','-show_entries','stream=codec_type,duration,nb_read_frames:format=duration',
+    '-of','json',sceneOutput,
+  ]));
+  assert.equal(Number(sceneProbe.streams.find(s=>s.codec_type==='video').nb_read_frames),60);
+  assert(Math.abs(Number(sceneProbe.streams.find(s=>s.codec_type==='audio').duration)-2)<.1);
+  function sampleFrame(file, n) {
+    const proc=spawnSync(process.env.FFMPEG_PATH,
+      ['-v','error','-i',file,'-vf',`select=eq(n\\,${n}),scale=96:54`,'-frames:v','1','-pix_fmt','rgb24','-f','rawvideo','-'],
+      { windowsHide:true,timeout:30000,maxBuffer:1024*1024 });
+    assert.equal(proc.status,0,String(proc.error??proc.stderr));
+    assert.equal(proc.stdout.length,96*54*3);
+    return proc.stdout;
+  }
+  function diff(base,composite) {
+    const changed=new Set();
+    for(let i=0;i<base.length;i+=3) if(Math.max(...[0,1,2].map(k=>Math.abs(base[i+k]-composite[i+k])))>45)changed.add(i/3);
+    return changed;
+  }
+  const changedFirst=diff(sampleFrame(master,0),sampleFrame(sceneOutput,0));
+  const changedLast=diff(sampleFrame(master,11),sampleFrame(sceneOutput,11));
+  const afterEnd=diff(sampleFrame(master,20),sampleFrame(sceneOutput,20));
+  assert(changedFirst.size>60&&changedLast.size>60,'Actual 3D pixels must appear over picture at both frames');
+  assert(changedFirst.size<96*54*.55&&changedLast.size<96*54*.55,'Transparent background must preserve the underlying picture');
+  const motion=[...changedFirst].filter(i=>!changedLast.has(i)).length+[...changedLast].filter(i=>!changedFirst.has(i)).length;
+  assert(motion>60,'Foreground composition must change over the animated source frames');
+  assert(afterEnd.size<96*54*.04,'After the scene ends the original picture must remain');
+  assert.deepEqual(JSON.parse(await fs.readFile(projectPath,'utf8')),sceneSaved,'3D delivery must not flatten or mutate the saved scene');
+  assert.deepEqual(await fs.readFile(original),unchanged);
+  await expect(page.locator('.export-progress strong')).toContainText('completed',{timeout:30000});
+  await page.screenshot({path:path.join(outputArtifacts,'native-3d-delivered.png')});
+  await fs.writeFile(path.join(outputArtifacts,'scene-result.json'),JSON.stringify({
+    sceneAssetId:sceneAsset.id,sourceFrames:12,outputFrames:60,changedFirst:changedFirst.size,
+    changedLast:changedLast.size,motion,afterEnd:afterEnd.size,probe:sceneProbe,exported:sceneFinal,
+    evidence:'Actual native WebView2 editable scene and same scene renderer frame stream, FFmpeg compositing, baseline comparison',
+  },null,2));
+  console.log('Native dynamic 3D qualification passed: editable scene, keyframes, reopen, streamed export, measured transparency and motion.');
 } catch (error) {
   console.error('Native journey failed:', error);
   // Useful evidence when the endpoint never opens (no DOM screenshot exists).

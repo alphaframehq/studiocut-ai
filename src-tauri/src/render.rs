@@ -120,8 +120,27 @@ impl ExportManager {
         settings: ExportSettings,
         media_root: Option<PathBuf>,
     ) -> Result<Snapshot, String> {
+        self.start_with_scene_sources(project, output, settings, media_root, None)
+    }
+
+    /// Consume a private frame lease created by the live scene renderer;
+    /// the job owns its temporary files until completion/failure/cancel.
+    pub fn start_with_scene_sources(
+        &self,
+        project: Project,
+        output: PathBuf,
+        settings: ExportSettings,
+        media_root: Option<PathBuf>,
+        scenes: Option<crate::scene_frames::SceneMaterialization>,
+    ) -> Result<Snapshot, String> {
         project.validate()?;
         settings.validate()?;
+        let expected_scenes = crate::scene_frames::requirements(&project, &settings)?;
+        match &scenes {
+            Some(lease) if !expected_scenes.is_empty() => lease.verify(&project, &settings)?,
+            None if expected_scenes.is_empty() => {}
+            _ => return Err("Active 3D scenes require a matching live scene frame lease".into()),
+        }
         if settings.use_proxy && media_root.is_none() {
             return Err("Proxy export needs the media cache location".into());
         }
@@ -171,6 +190,7 @@ impl ExportManager {
                 &output,
                 &settings,
                 media_root.as_deref(),
+                scenes.as_ref(),
                 &cancel,
             );
             if let Err(error) = result {
@@ -268,6 +288,7 @@ impl ExportManager {
         output: &Path,
         settings: &ExportSettings,
         media_root: Option<&Path>,
+        scenes: Option<&crate::scene_frames::SceneMaterialization>,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
         let directory = tempfile::Builder::new()
@@ -282,7 +303,9 @@ impl ExportManager {
                     && t.clips.iter().any(|c| c.asset_id == a.id)
             })
         }) {
-            crate::media::verified_source(asset)?;
+            if asset.kind != "scene3d" {
+                crate::media::verified_source(asset)?;
+            }
         }
         let plan = segments::plan(project, settings.fps)?;
         let ranges = &plan.ranges;
@@ -350,16 +373,36 @@ impl ExportManager {
                 "No working encoder, including libx264. Install a compatible FFmpeg build.",
             )?
         };
+        let scene_sources = if let Some(lease) = scenes {
+            lease.encode(cancel,|number,total|self.update(id,|s| {
+                s.disclosure=format!("Verifying lossless alpha scene stream {number}/{total} from live engine frames");
+            }))?
+        } else {
+            crate::scene_frames::SceneSources::new()
+        };
         let (inputs, proxy_clips, total_clips) = if segmented {
             self.update(id, |s| {
                 s.state = "rendering".into();
                 s.disclosure = format!("Rendering {} bounded ranges to lossless temporary picture/PCM. Final video and audio encode runs once.", ranges.len());
             });
             self.render_sections(
-                id, project, settings, media_root, root, &plan, duration, cancel,
+                id,
+                project,
+                settings,
+                media_root,
+                root,
+                &plan,
+                duration,
+                &scene_sources,
+                cancel,
             )?
         } else {
-            let compiled = filtergraph::compile_with_media_root(project, settings, media_root)?;
+            let compiled = filtergraph::compile_with_scene_sources(
+                project,
+                settings,
+                media_root,
+                &scene_sources,
+            )?;
             for (name, text) in &compiled.resources {
                 fs::write(root.join(name), text).map_err(|e| e.to_string())?;
             }
@@ -388,6 +431,9 @@ impl ExportManager {
             } else {
                 format!("Export encoder: {encoder}.{proxy_note}")
             };
+            if !scene_sources.is_empty(){
+                s.disclosure.push_str(&format!(" {} live 3D scene source streams materialized with exact frame counts and alpha; original scene assets remain editable.",scene_sources.len()));
+            }
             if segmented {
                 s.disclosure.push_str(&format!(" Assembling {} bounded lossless ranges with continuous master limiter and one final encode.", ranges.len()));
                 if !plan.beds.is_empty() {
@@ -507,6 +553,7 @@ impl ExportManager {
         root: &Path,
         plan: &segments::Plan,
         duration: f64,
+        scene_sources: &crate::scene_frames::SceneSources,
         cancel: &AtomicBool,
     ) -> Result<(Vec<String>, usize, usize), String> {
         let mut manifest = String::from("ffconcat version 1.0\n");
@@ -573,7 +620,13 @@ impl ExportManager {
             }
             let section = segments::section(project, range, &plan.beds);
             let frames = range.end - range.start;
-            let compiled = filtergraph::compile_section(&section, settings, media_root, frames)?;
+            let compiled = filtergraph::compile_section(
+                &section,
+                settings,
+                media_root,
+                frames,
+                scene_sources,
+            )?;
             proxy_count += compiled.proxy_clips;
             total_count += compiled.total_clips;
             for (name, text) in &compiled.resources {

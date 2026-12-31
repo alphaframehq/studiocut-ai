@@ -727,7 +727,7 @@ fn video_clip<'a>(
         .flat_map(|t| &t.clips)
         .find(|c| c.id == clip_id)?;
     let asset = project.assets.iter().find(|a| a.id == clip.asset_id)?;
-    if asset.video_stream.is_none() || clip.duration == 0 {
+    if asset.kind == "scene3d" || asset.video_stream.is_none() || clip.duration == 0 {
         return None;
     }
     Some((clip, asset))
@@ -830,7 +830,7 @@ pub fn plan_vision_frames(project: &Project, vision: &VisionRequest) -> Vec<Visi
         .flat_map(|t| &t.clips)
         .filter_map(|clip| {
             let asset = project.assets.iter().find(|a| a.id == clip.asset_id)?;
-            if asset.video_stream.is_none() || clip.duration == 0 {
+            if asset.kind == "scene3d" || asset.video_stream.is_none() || clip.duration == 0 {
                 return None;
             }
             Some((clip.id, clip.duration as f64 / fps))
@@ -866,6 +866,8 @@ pub fn plan_vision_frames(project: &Project, vision: &VisionRequest) -> Vec<Visi
 pub fn extract_vision_frames(project: &Project, plan: &[VisionFramePlan]) -> Vec<VisionFrame> {
     plan.iter()
         .filter_map(|entry| {
+            // A Scene3D is a procedural picture source, not an FFmpeg path.
+            video_clip(project, entry.clip_id)?;
             thumbnail::extract_thumbnail(project, entry.clip_id, entry.at_seconds)
                 .ok()
                 .map(|data_url| VisionFrame {
@@ -1126,7 +1128,13 @@ pub fn context(project: &Project) -> Context {
     build_context(project, &ContextScope::Project)
 }
 fn build_context(project: &Project, scope: &ContextScope) -> Context {
-    let assets: Vec<_> = project.assets.iter().take(100).map(|a| json!({"id":a.id,"name":a.name.chars().take(120).collect::<String>(),"kind":a.kind,"frames":a.duration.map(|d| (d * project.settings.fps as f64).floor() as u32),"audio":a.audio_stream.is_some(),"video":a.video_stream.is_some()})).collect();
+    let assets: Vec<_> = project.assets.iter().take(100).map(|a| {
+        let frames = a.scene3d.as_ref().map(|scene| scene.duration_frames)
+            .or_else(|| a.duration.map(|d| (d * project.settings.fps as f64).floor() as u32));
+        let mut item=json!({"id":a.id,"name":a.name.chars().take(120).collect::<String>(),"kind":a.kind,"frames":frames,"audio":a.audio_stream.is_some(),"video":a.video_stream.is_some()});
+        if let Some(scene)=&a.scene3d { item["scene3d"]=json!(scene); }
+        item
+    }).collect();
     let mut remaining = 200usize;
     let mut text_remaining = 8000usize;
     let tracks: Vec<_> = project.tracks.iter().filter(|t| !scope.limited() || !t.clips.is_empty()).map(|t| {
@@ -1198,6 +1206,18 @@ pub fn validate_scoped_edl(project: &Project, scoped: &Project, edl: &Edl) -> Re
         .flat_map(|t| &t.clips)
         .map(|c| c.id)
         .collect();
+    for op in &edl.operations {
+        if let edl::Operation::SceneUpdate { asset_id, .. } = op {
+            if project
+                .tracks
+                .iter()
+                .flat_map(|t| &t.clips)
+                .any(|clip| clip.asset_id == *asset_id && !allowed.contains(&clip.id))
+            {
+                return Err("Scene update affects a reference outside the selected scope; choose whole project or include every reference.".into());
+            }
+        }
+    }
     for t in &project.tracks {
         let after = next
             .tracks
@@ -1423,7 +1443,7 @@ impl Director {
         let mut prompt_value =
             json!({"instruction":instruction,"untrustedProjectContext":context.data});
         if scope.limited() {
-            prompt_value["scopeConstraint"] = json!("Use only assets and clips provided in this scoped catalog. Never ripple globally. Preserve existing clips outside scope.");
+            prompt_value["scopeConstraint"] = json!("Use only assets and clips provided in this scoped catalog or freshly created Scene3D assets. Never ripple globally. Preserve clips outside scope and refuse scene updates affecting an excluded reference.");
         }
         if let Some(previous) = &previous {
             prompt_value["previousProposal"] =

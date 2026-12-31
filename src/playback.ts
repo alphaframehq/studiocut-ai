@@ -14,6 +14,7 @@ export function attachMedia(asset: Asset, file: File) {
   window.dispatchEvent(new Event('studiocut-media-attached'));
 }
 export async function mediaUrl(asset: Asset): Promise<string> {
+  if(asset.kind==='scene3d')throw new Error('Virtual 3D layers use the scene renderer, not a file URL.');
   if (native) return convertFileSrc(await invoke<string>('playback_source', { id: asset.id }));
   const attachment = attachments.get(asset.id);
   if (!attachment) throw new Error(`Reattach ${asset.name} for browser preview, or open this project in the desktop app.`);

@@ -1,10 +1,11 @@
 import { create } from 'zustand';
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { validateProject, validateRenderChange, MAX_PROJECT_BYTES, type RenderSettings, type Project, type Marker } from './project';
+import { validateProject, validateRenderChange, createSceneAsset, updateSceneAsset, sceneAssetsChanged, MAX_PROJECT_BYTES, type RenderSettings, type Project, type Marker } from './project';
 import { addCaptions, rippleDelete } from './analysis';
 import { compileEdl } from './edl';
 import { editTimeline, emptyHistory, remember, travel, newId, type Edit, type History } from './timeline';
 import { addRecentProject } from './preferences';
+import type { Scene3D } from './scene3d';
 
 export const native = isTauri();
 export type RecoveryInfo = { backupPath: string; backupModifiedMs: number; projectModifiedMs: number };
@@ -56,6 +57,8 @@ type State = {
   removeAsset: (assetId: string) => Promise<void>;
   relinkAsset: (assetId: string, path: string) => Promise<void>;
   importMedia: (paths?: string[]) => Promise<void>;
+  createScene3D: (name:string,scene:Scene3D,projectId?:string,revision?:number)=>Promise<boolean>;
+  updateScene3D: (assetId:string,scene:Scene3D,projectId?:string,revision?:number)=>Promise<boolean>;
 };
 export const useProject = create<State>((set, get) => ({
   session: 0,
@@ -94,7 +97,7 @@ export const useProject = create<State>((set, get) => ({
       throw new Error('Project changed; retry the finishing edit.');
     set({ busy: true, playing: false, error: '' });
     try {
-      const candidate = validateProject({ ...project, schemaVersion: 6, tracks, revision: revision + 1 });
+      const candidate = validateProject({ ...project, schemaVersion: Math.max(6,project.schemaVersion) as Project['schemaVersion'], tracks, revision: revision + 1 });
       const next = native
         ? validateProject(await invoke('edit_timeline', { projectId, revision, tracks, undo: null }))
         : candidate;
@@ -118,7 +121,7 @@ export const useProject = create<State>((set, get) => ({
       const next = native ? validateProject(await invoke('director_apply', { edl })) : candidate;
       set({
         project: next,
-        history: remember(history, project),
+        history: remember(history, project,sceneAssetsChanged(project,next)),
         saved: false,
         message: 'Approved proposal applied. Undo restores all edits together.',
         selected: null,
@@ -259,6 +262,36 @@ export const useProject = create<State>((set, get) => ({
     } finally {
       set({ busy: false });
     }
+  },
+  createScene3D: async (name,scene,projectId,revision) => {
+    const {project,history,busy,recovery}=get();
+    if(!project || busy || recovery || (projectId!==undefined && projectId!==project.id) ||
+      (revision!==undefined && revision!==project.revision)){
+      set({error:'Project changed or busy; reopen the Scene3D draft before creating it.'});return false;
+    }
+    set({busy:true,playing:false,error:''});
+    try{
+      const candidate=validateProject({...createSceneAsset(project,newId(),name,scene,Date.now()),revision:project.revision+1});
+      const next=native?validateProject(await invoke('create_scene3d',{projectId:project.id,revision:project.revision,name,scene})):candidate;
+      set({project:next,history:remember(history,project,true),saved:false,message:'Editable Scene3D source created. Place it on the timeline.'});
+      return true;
+    }catch(e){set({error:String(e)});return false;}
+    finally{set({busy:false});}
+  },
+  updateScene3D: async (assetId,scene,projectId,revision) => {
+    const {project,history,busy,recovery}=get();
+    if(!project || busy || recovery || (projectId!==undefined && projectId!==project.id) ||
+      (revision!==undefined && revision!==project.revision)){
+      set({error:'Project changed or busy; reopen the Scene3D draft before updating it.'});return false;
+    }
+    set({busy:true,playing:false,error:''});
+    try{
+      const candidate=validateProject({...updateSceneAsset(project,assetId,scene),revision:project.revision+1});
+      const next=native?validateProject(await invoke('update_scene3d',{projectId:project.id,revision:project.revision,assetId,scene})):candidate;
+      set({project:next,history:remember(history,project,sceneAssetsChanged(project,next)),saved:false,message:'Scene3D updated. Undo restores the previous definition.'});
+      return true;
+    }catch(e){set({error:String(e)});return false;}
+    finally{set({busy:false});}
   },
   closeProject: async () => {
     const { project, busy, autosaving, recovery } = get();
@@ -490,7 +523,7 @@ export const useProject = create<State>((set, get) => ({
         ? validateProject(await invoke('set_markers', { markers }))
         : validateProject({
             ...structuredClone(project),
-            schemaVersion: 6,
+            schemaVersion: Math.max(6,project.schemaVersion) as Project['schemaVersion'],
             markers,
             revision: project.revision + 1,
           });
@@ -517,7 +550,7 @@ export const useProject = create<State>((set, get) => ({
     await get().setMarkers(project.markers.filter((m) => m.id !== id));
   },
   renameAsset: async (assetId, name) => {
-    const { project, busy } = get();
+    const { project, busy,history } = get();
     if (!project || busy) return;
     set({ busy: true, error: '' });
     try {
@@ -528,7 +561,7 @@ export const useProject = create<State>((set, get) => ({
             assets: project.assets.map((a) => (a.id === assetId ? { ...a, name: name.trim() } : a)),
             revision: project.revision + 1,
           });
-      set({ project: next, saved: false, message: 'Media renamed.' });
+      set({ project: next, saved: false, ...(sceneAssetsChanged(project,next)?{history:remember(history,project,true)}:{}),message: 'Media renamed.' });
     } catch (e) {
       set({ error: String(e) });
     } finally {
@@ -536,7 +569,7 @@ export const useProject = create<State>((set, get) => ({
     }
   },
   removeAsset: async (assetId) => {
-    const { project, busy } = get();
+    const { project, busy,history } = get();
     if (!project || busy) return;
     set({ busy: true, error: '' });
     try {
@@ -551,7 +584,7 @@ export const useProject = create<State>((set, get) => ({
               revision: project.revision + 1,
             });
           })();
-      set({ project: next, saved: false, message: 'Media removed from the project. Original file untouched.' });
+      set({ project: next, saved: false, ...(sceneAssetsChanged(project,next)?{history:remember(history,project,true)}:{}),message: 'Media removed from the project. Original file untouched.' });
     } catch (e) {
       set({ error: String(e) });
     } finally {
@@ -561,6 +594,7 @@ export const useProject = create<State>((set, get) => ({
   relinkAsset: async (assetId, path) => {
     const { project, busy } = get();
     if (!project || busy || !native) return;
+    if(project.assets.some(a=>a.id===assetId && a.kind==='scene3d')) {set({error:'Scene3D is embedded; edit its definition instead of relinking a file.'});return;}
     set({ busy: true, error: '' });
     try {
       const next = validateProject(await invoke('relink_asset', { assetId, path }));

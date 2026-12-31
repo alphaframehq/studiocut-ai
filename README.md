@@ -36,13 +36,21 @@ app for media import, model requests, FFmpeg analysis and rendering.
 
 Mixer gains now belong to the project, not the device. Select **Finish → Mixer**, choose a gain, and click **Apply gain**. A legacy device-local gain is offered as **Import device gain** until explicitly saved. Stored face-tracking keyframes follow the selected, original-speed source clip and matching cover export aspect. Trim, split, retime, or source replacement invalidates the old crop until it is tracked again; undo can restore a matching plan. Both decisions are revisioned and included in project save, recovery and edit undo.
 
-Existing v1–v6 files still open without migration. Projects with new render decisions include an optional extension field and require a current StudioCut build to reopen; project data never contains credentials or executable FFmpeg expressions. Project JSON is bounded at 4 MiB (32 tracks and 2,000 clips); original footage remains external.
+Existing v1–v6 files still open without migration; editable 3D scenes use schema v7. Projects with new render decisions include an optional extension field and require a current StudioCut build to reopen; project data never contains credentials or executable FFmpeg expressions. Project JSON is bounded at 4 MiB (32 tracks and 2,000 clips); original footage remains external.
+
+### Dynamic 3D and agent flow
+
+Under **Finish → 3D Scene**, create a parametric scene, set object transforms and source-frame keys, camera and light, and place it on a picture track. A lazy-loaded Three.js engine renders the scene against the same playhead and existing layer compositing. Its scene graph stays editable and revisioned in the project; save/reopen and undo do not require a separate editor or flattened import. AI can propose typed scene creation and updates subject to the existing review/approval.
+
+For delivery, choose the matching project canvas, Fit, original media and project frame rate. The same scene renderer produces one frame at a time, with native acknowledgements and bounded private staging; native FFmpeg validates and composites the scene with picture/audio. The first slice supports primitive geometry and a bounded Full HD frame budget, not arbitrary model imports, rigging, HDR or unrestricted cinematic 3D. See the [dynamic core and qualification gates](docs/DYNAMIC_STUDIO_CORE.md).
+
+The Director crew uses correlated [local native IPC task acknowledgements](docs/AGENT_FLOW.md), exact dependency handoffs, cancellation boundaries and scoped custom creative instructions. The existing role setup/monitor remains the user interface; the core does not expose a new network server or require one model provider.
 
 ## Features
 
 ### Editing
 
-- **Projects** — versioned `.studiocut` files (schema v1–v6), atomic
+- **Projects** — versioned `.studiocut` files (schema v1–v7), atomic
   save/reopen, 50-step session undo.
 - **Media import** — FFprobe metadata, SQLite index, thumbnails, waveforms.
 - **Timeline** — multi-track video, audio and caption editing: move, trim,
@@ -204,7 +212,7 @@ npm run tauri build  # release desktop build (license-gated; builds the installe
 
 ### Project format
 
-StudioCut AI projects are `.studiocut` files (JSON, schema v1–v6). The
+StudioCut AI projects are `.studiocut` files (JSON, schema v1–v7). The
 application upgrades older schemas on open and saves atomically.
 
 ## Settings (in-app, Settings button)

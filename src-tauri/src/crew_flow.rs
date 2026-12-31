@@ -21,6 +21,24 @@ pub enum Role {
     Continuity,
 }
 
+impl Role {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Director => "Director",
+            Self::Picture => "Picture editor",
+            Self::SoundColor => "Sound & color",
+            Self::Continuity => "Continuity editor",
+        }
+    }
+    fn instruction(self) -> &'static str {
+        match self {
+            Self::Director=>"Plan a coherent edit using only supplied media and supported operations.",
+            Self::Picture=>"Build a coherent cut with the requested pacing. Preserve production sound, intentional pauses, locked tracks and continuity.",
+            Self::SoundColor=>"Refine the preceding edit with motivated sound ducking, colour and caption work only where supported. Preserve the approved creative direction.",
+            Self::Continuity=>"Check source handles, continuity, sync, ordering and references. Remove speculative changes and fix conflicts.",
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskEnvelope {
@@ -35,6 +53,41 @@ pub struct TaskEnvelope {
     pub previous_proposal_id: Option<String>,
 }
 impl TaskEnvelope {
+    /// Match the actual outbound brief against the role selected in the
+    /// native envelope. Editable lower-priority fields are data, never
+    /// authority to widen scopes or consent.
+    pub fn validate_brief(&self, instruction: &str) -> Result<(), String> {
+        if instruction.len() > 4000 {
+            return Err("Crew brief exceeds 4,000 bytes".into());
+        }
+        let raw = instruction
+            .lines()
+            .find_map(|line| line.strip_prefix("Role and guidance: "))
+            .ok_or("Missing built-in crew role in outbound brief")?;
+        let obj: serde_json::Value =
+            serde_json::from_str(raw).map_err(|_| "Malformed crew role and guidance")?;
+        let map = obj.as_object().ok_or("Malformed crew role and guidance")?;
+        if map.keys().any(|key| {
+            !["role", "builtIn", "project", "roleCustom", "session"].contains(&key.as_str())
+        }) || obj["role"].as_str() != Some(self.role.label())
+            || obj["builtIn"].as_str() != Some(self.role.instruction())
+        {
+            return Err("Outbound built-in role differs from native crew task".into());
+        }
+        for key in ["project", "roleCustom", "session"] {
+            if let Some(value) = map.get(key) {
+                let text = value.as_str().ok_or("Invalid custom crew guidance")?;
+                if text.len() > 600
+                    || text
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                {
+                    return Err("Invalid custom crew guidance".into());
+                }
+            }
+        }
+        Ok(())
+    }
     fn validate(&self, project: Uuid, revision: u64, previous: Option<&str>) -> Result<(), String> {
         let expected = match (self.total, self.sequence) {
             (1, 1) => Role::Director,
@@ -62,6 +115,34 @@ impl TaskEnvelope {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NativePhase {
+    Admitted,
+    ResultReady,
+    Failed,
+}
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeEvent {
+    pub task: TaskEnvelope,
+    pub phase: NativePhase,
+    pub ordinal: u16,
+}
+impl NativeEvent {
+    pub fn new(task: &TaskEnvelope, phase: NativePhase) -> Self {
+        Self {
+            task: task.clone(),
+            phase,
+            ordinal: u16::from(task.sequence) * 2
+                - if matches!(phase, NativePhase::Admitted) {
+                    1
+                } else {
+                    0
+                },
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskReceipt {
@@ -160,7 +241,7 @@ impl CrewRegistry {
                 .previous
                 .as_ref()
                 .ok_or("Previous crew task has not completed")?;
-            if id != expected.0 || fingerprint(edl)? != expected.1 {
+            if id != expected.0.as_str() || fingerprint(edl)? != expected.1 {
                 return Err(
                     "Crew dependency does not match the acknowledged preceding draft".into(),
                 );
@@ -307,6 +388,22 @@ mod tests {
         assert!(registry
             .accept(&third, project, 7, Some(("p2", &edl)))
             .is_err());
+    }
+    #[test]
+    fn built_in_role_is_enforced_before_external_request() {
+        let task = task(Uuid::new_v4(), Uuid::new_v4(), 1, None, None);
+        let good = format!(
+            "Role and guidance: {}",
+            serde_json::json!({"role":task.role.label(),"builtIn":task.role.instruction(),"project":"Keep pauses."})
+        );
+        assert!(task.validate_brief(&good).is_ok());
+        assert!(task
+            .validate_brief(&good.replace("Picture editor", "Director"))
+            .is_err());
+        assert!(task
+            .validate_brief(&good.replace("Keep pauses.", &"x".repeat(601)))
+            .is_err());
+        assert!(task.validate_brief("No role").is_err());
     }
     #[test]
     fn failure_closes_run_and_registry_bounds_replay_window() {

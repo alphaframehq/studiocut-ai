@@ -141,6 +141,9 @@ fn now_ms() -> u64 {
 }
 
 fn source_fingerprint(asset: &Asset) -> Result<(u64, String), String> {
+    if asset.is_scene_source() {
+        return Err("Scene3D is not a file source".into());
+    }
     let path = Path::new(&asset.source_path);
     let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
     if !metadata.is_file() || metadata.len() == 0 {
@@ -184,6 +187,13 @@ fn read_record(root: &Path, asset_id: Uuid) -> Option<ProxyRecord> {
 /// fingerprint no longer matches the original, or whose proxy file is
 /// gone, reports [`ProxyState::Missing`]. Never touches the original.
 pub fn proxy_status(root: &Path, asset: &Asset) -> ProxyStatus {
+    if asset.is_scene_source() {
+        let mut status = ProxyStatus::missing();
+        status.error = Some(
+            "3D scenes render directly from the live engine; file proxies are not supported".into(),
+        );
+        return status;
+    }
     let Some(record) = read_record(root, asset.id) else {
         return ProxyStatus::missing();
     };
@@ -237,6 +247,9 @@ pub fn proxy_status(root: &Path, asset: &Asset) -> ProxyStatus {
 /// passed to a hardware encoder. Probing runs on every generation, as
 /// in export; the resolved encoder is recorded on the proxy record.
 pub fn generate_proxy(root: &Path, asset: &Asset, preference: &str) -> Result<ProxyStatus, String> {
+    if asset.is_scene_source() {
+        return Err("3D scenes use the live renderer, not file proxies".into());
+    }
     if asset.video_stream.is_none() {
         return Err("Proxies are only generated for video assets".into());
     }
@@ -370,6 +383,9 @@ pub fn generate_proxy(root: &Path, asset: &Asset, preference: &str) -> Result<Pr
 /// Delete an asset's proxy and its state record. The original media is
 /// never touched.
 pub fn delete_proxy(root: &Path, asset: &Asset) -> Result<ProxyStatus, String> {
+    if asset.is_scene_source() {
+        return Err("3D scenes do not have file proxies".into());
+    }
     let path = proxy_path_for(root, asset.id);
     if path.exists() {
         fs::remove_file(&path).map_err(|e| e.to_string())?;
@@ -385,6 +401,9 @@ pub fn delete_proxy(root: &Path, asset: &Asset) -> Result<ProxyStatus, String> {
 /// proxy is ready and matches the original; callers fall back to the
 /// original media in that case.
 pub fn proxy_source(root: &Path, asset: &Asset) -> Result<PathBuf, String> {
+    if asset.is_scene_source() {
+        return Err("3D scenes do not have file proxies".into());
+    }
     let status = proxy_status(root, asset);
     if status.state != ProxyState::Ready {
         return Err("No proxy is ready for this asset".into());
@@ -429,6 +448,9 @@ impl ExportSource {
 /// or changed (see [`media::verified_source`]); the original file is
 /// only read, never written.
 pub fn export_source(root: &Path, asset: &Asset, use_proxy: bool) -> Result<ExportSource, String> {
+    if asset.is_scene_source() {
+        return Err("3D scene export requires a live frame lease".into());
+    }
     if use_proxy {
         if let Ok(path) = proxy_source(root, asset) {
             return Ok(ExportSource::Proxy(path));
@@ -536,6 +558,7 @@ mod tests {
             channels: None,
             created_at: 0,
             bin: String::new(),
+            scene3d: None,
         };
         (asset, path)
     }
@@ -653,6 +676,7 @@ mod tests {
             channels: None,
             created_at: 0,
             bin: String::new(),
+            scene3d: None,
         };
         assert_eq!(
             proxy_status(directory.path(), &asset),
