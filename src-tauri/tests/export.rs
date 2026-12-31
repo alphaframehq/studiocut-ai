@@ -553,4 +553,13 @@ fn vertical_and_square_exports_render_native_canvases() {
     let final_state = wait(&manager, job.id);
     assert_eq!(final_state.state, "completed", "{final_state:?}");
     assert_eq!(probe_dimensions(&output), (608, 1080));
+
+    let portrait = root.path().join("portrait.mp4");
+    let mut delivery = vertical_settings("cover");
+    delivery.height = 1920;
+    delivery.fps = 25;
+    let job = manager.start(p, portrait.clone(), delivery).unwrap();
+    let result = wait(&manager, job.id);
+    assert_eq!(result.state, "completed", "{result:?}");
+    assert_eq!(probe_dimensions(&portrait), (1080, 1920));
 }

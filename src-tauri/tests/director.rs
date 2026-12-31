@@ -296,6 +296,25 @@ fn provider_contracts_context_limits_and_missing_credentials() {
 }
 
 #[test]
+fn pinned_vision_never_substitutes_other_footage() {
+    let (_temp, p) = fixture();
+    let clip_id = p.tracks[0].clips[0].id;
+    let mut vision = VisionRequest {
+        enabled: true,
+        reference_clips: Some(vec![Uuid::new_v4(), clip_id]),
+        ..Default::default()
+    };
+    let frames = director::plan_vision_frames(&p, &vision);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].clip_id, clip_id);
+    assert_eq!(frames[0].at_seconds, 2.0);
+    vision.reference_clips = Some(vec![Uuid::new_v4()]);
+    assert!(director::plan_vision_frames(&p, &vision).is_empty());
+    vision.reference_clips = Some(vec![]);
+    assert!(director::plan_vision_frames(&p, &vision).is_empty());
+}
+
+#[test]
 fn vision_frames_are_planned_from_scenes_or_evenly_spaced() {
     let (_temp, p) = fixture();
     let clip_id = p.tracks[0].clips[0].id;
@@ -315,6 +334,7 @@ fn vision_frames_are_planned_from_scenes_or_evenly_spaced() {
     let from_scenes = director::plan_vision_frames(
         &p,
         &VisionRequest {
+            reference_clips: None,
             enabled: true,
             clip_id: Some(clip_id),
             scenes: scenes.clone(),
@@ -328,6 +348,7 @@ fn vision_frames_are_planned_from_scenes_or_evenly_spaced() {
     let even = director::plan_vision_frames(
         &p,
         &VisionRequest {
+            reference_clips: None,
             enabled: true,
             clip_id: None,
             scenes: vec![],
@@ -341,6 +362,7 @@ fn vision_frames_are_planned_from_scenes_or_evenly_spaced() {
     let unknown = director::plan_vision_frames(
         &p,
         &VisionRequest {
+            reference_clips: None,
             enabled: true,
             clip_id: Some(Uuid::new_v4()),
             scenes,
@@ -354,6 +376,7 @@ fn vision_frames_are_planned_from_scenes_or_evenly_spaced() {
 fn vision_preview_reports_capability_without_calling_a_provider() {
     let (_temp, p) = fixture();
     let vision = VisionRequest {
+        reference_clips: None,
         enabled: true,
         clip_id: None,
         scenes: vec![],
@@ -405,6 +428,7 @@ fn propose_with_vision_and_no_key_fails_before_any_frame_is_sent() {
             None,
             None,
             VisionRequest {
+                reference_clips: None,
                 enabled: true,
                 clip_id: None,
                 scenes: vec![],
@@ -598,6 +622,7 @@ fn ollama_propose_against_loopback_mock_returns_plan_and_edl() {
             None,
             None,
             VisionRequest {
+                reference_clips: None,
                 enabled: false,
                 clip_id: None,
                 scenes: vec![],

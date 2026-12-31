@@ -189,6 +189,7 @@ export function DirectorPanel() {
   const [modelsError, setModelsError] = useState('');
   const [modelsNote, setModelsNote] = useState('');
   const [visionEnabled, setVisionEnabled] = useState(false);
+  const [pinsOnly, setPinsOnly] = useState(false);
   const [visionScenes, setVisionScenes] = useState<{ clipId: string; scenes: Scene[] } | null>(null);
   const [visionScenesLoading, setVisionScenesLoading] = useState(false);
   const [visionPreview, setVisionPreview] = useState('');
@@ -373,11 +374,27 @@ export function DirectorPanel() {
         projectId: project.id,
         revision: project.revision,
         config,
-        vision: { enabled: true, clipId: visionScenes?.clipId ?? null, scenes: visionScenes?.scenes ?? [] },
+        vision: {
+          enabled: true,
+          referenceClips: pinsOnly ? memory.references : null,
+          clipId: visionScenes?.clipId ?? null,
+          scenes: visionScenes?.scenes ?? [],
+        },
       },
     )
       .then((found) => {
-        if (!cancelled) setVisionPreview(found.note);
+        if (!cancelled)
+          setVisionPreview(
+            found.note +
+              (pinsOnly ? ' Pinned shots only. ' : ' ') +
+              found.frames
+                .map((f) => {
+                  const clip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === f.clipId);
+                  const name = project.assets.find((a) => a.id === clip?.assetId)?.name ?? 'Clip';
+                  return name + ' +' + f.atSeconds.toFixed(2) + 's';
+                })
+                .join(' · '),
+          );
       })
       .catch(() => {
         if (!cancelled) setVisionPreview('');
@@ -385,10 +402,30 @@ export function DirectorPanel() {
     return () => {
       cancelled = true;
     };
-  }, [native, visionWillSend, project?.id, project?.revision, config.provider, config.model, visionScenes]);
+  }, [
+    native,
+    visionWillSend,
+    project?.id,
+    project?.revision,
+    config.provider,
+    config.model,
+    visionScenes,
+    pinsOnly,
+    memory.references,
+  ]);
   useEffect(() => {
     setConsent(false);
-  }, [config.model, includeContext, crew, memory, evidence, visionWillSend, project?.revision, visionScenes]);
+  }, [
+    config.model,
+    includeContext,
+    crew,
+    memory,
+    evidence,
+    visionWillSend,
+    project?.revision,
+    visionScenes,
+    pinsOnly,
+  ]);
   useEffect(() => {
     setEvidence(null);
     setVisionScenes(null);
@@ -614,6 +651,7 @@ export function DirectorPanel() {
           learnedPreferences: learned || null,
           vision: {
             enabled: visionWillSend && result === null,
+            referenceClips: pinsOnly && result === null ? memory.references : null,
             clipId: visionScenes?.clipId ?? null,
             scenes: visionScenes?.scenes ?? [],
           },
@@ -1059,6 +1097,17 @@ export function DirectorPanel() {
                       'Frames are taken at scene boundaries when available, otherwise evenly spaced across the project. Each frame is at most 500 KB. Frames are sent only to this provider, using your configured key.'}
                   </p>
                   {visionWillSend && (
+                    <label className="consent">
+                      <input
+                        type="checkbox"
+                        checked={pinsOnly}
+                        disabled={working}
+                        onChange={(e) => setPinsOnly(e.target.checked)}
+                      />
+                      Only pinned shots · one middle frame each. Missing pins send no substitute frames.
+                    </label>
+                  )}
+                  {visionWillSend && !pinsOnly && (
                     <div className="director-actions">
                       <button
                         className="button secondary"

@@ -35,13 +35,11 @@ const project = {
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 async function load(page: Page) {
   await page.goto('/');
-  await page
-    .getByLabel('Open project file')
-    .setInputFiles({
-      name: 'test.studiocut',
-      mimeType: 'application/json',
-      buffer: Buffer.from(JSON.stringify(project)),
-    });
+  await page.getByLabel('Open project file').setInputFiles({
+    name: 'test.studiocut',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(project)),
+  });
   await expect(page.locator('.studio')).toBeVisible();
 }
 async function native(page: Page) {
@@ -331,4 +329,25 @@ test('project decisions inform repeated preferences only after opt-in', async ({
   );
   expect(prompt).toContain('["insert","avoid"]');
   await expect(page.getByLabel(/I approve sending/)).not.toBeChecked();
+});
+test('pinned vision is explicit, resets consent and sends only the pinned clip IDs', async ({ page }) => {
+  await native(page);
+  await button(page, 'Append to timeline').click();
+  await page.getByRole('link', { name: 'AI Director' }).click();
+  await page.locator('summary').filter({ hasText: 'Project memory' }).click();
+  await button(page, 'Pin selected clip').click();
+  await page.getByLabel('Editing goal').fill('Match the shot');
+  await page.getByLabel(/Include video frames/).check();
+  await page.getByLabel(/I approve sending/).check();
+  await page.getByLabel(/Only pinned shots/).check();
+  await expect(button(page, 'Generate edit proposal')).toBeDisabled();
+  await page.getByLabel(/I approve sending/).check();
+  await button(page, 'Generate edit proposal').click();
+  await expect(page.getByRole('heading', { name: 'Pass 1' })).toBeVisible();
+  const calls = await page.evaluate(() => (window as any).calls);
+  const sent = calls.find((c: any) => c.cmd === 'director_propose').args.vision;
+  expect(sent.enabled).toBe(true);
+  expect(sent.referenceClips).toEqual([
+    calls.find((c: any) => c.cmd === 'edit_timeline').args.tracks[0].clips[0].id,
+  ]);
 });

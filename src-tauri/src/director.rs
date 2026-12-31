@@ -583,6 +583,9 @@ pub struct VisionRequest {
     /// Scene boundaries for `clip_id`. Empty means evenly spaced frames.
     #[serde(default)]
     pub scenes: Vec<Scene>,
+    /// An explicit selection must never fall back to unrelated footage.
+    #[serde(default)]
+    pub reference_clips: Option<Vec<uuid::Uuid>>,
 }
 
 /// One frame the Director will send: its clip and clip-relative time.
@@ -690,6 +693,18 @@ pub fn plan_vision_frames(project: &Project, vision: &VisionRequest) -> Vec<Visi
     let fps = project.settings.fps as f64;
     if fps <= 0.0 {
         return vec![];
+    }
+    if let Some(ids) = &vision.reference_clips {
+        let mut selected = Vec::new();
+        for &clip_id in ids.iter().take(MAX_VISION_FRAMES) {
+            if let Some((clip, _)) = video_clip(project, clip_id) {
+                selected.push(VisionFramePlan {
+                    clip_id,
+                    at_seconds: (clip.duration / 2) as f64 / fps,
+                });
+            }
+        }
+        return selected;
     }
     // Scene-boundary frames for the named clip, when usable.
     if let Some(clip_id) = vision.clip_id {
@@ -1107,7 +1122,7 @@ impl Director {
         if let Some(preferences) = &learned_preferences {
             prompt_value["learnedPreferences"] = json!(preferences);
         }
-        let prompt = prompt_value.to_string();
+
         let titles = mode == "titles";
         // Vision: frames are extracted only after the provider key is
         // confirmed above, only for vision-capable models, and only in
@@ -1121,6 +1136,15 @@ impl Director {
         } else {
             extract_vision_frames(project, &preview.frames)
         };
+        if !frames.is_empty() {
+            // Bind each attachment to its source even after a failed extraction.
+            let index: Vec<_> = frames
+                .iter()
+                .map(|f| json!({"clipId": f.clip_id, "clipSeconds": f.at_seconds}))
+                .collect();
+            prompt_value["attachedFramesInOrder"] = json!(index);
+        }
+        let prompt = prompt_value.to_string();
         let vision_note = if titles {
             None
         } else if !vision.enabled {

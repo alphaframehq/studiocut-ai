@@ -36,7 +36,11 @@ pub fn extract_thumbnail(
         return Err("Thumbnail time must be inside the selected clip".to_string());
     }
     let source_path = media::verified_source(asset)?;
-    let source_time = clip.source_in as f64 / project.settings.fps as f64 + at_seconds;
+    let source_time = if asset.kind == "image" {
+        0.0
+    } else {
+        clip.source_in as f64 / project.settings.fps as f64 + at_seconds * clip.speed()
+    };
     let file = media::run(
         "ffmpeg",
         &[
@@ -45,6 +49,8 @@ pub fn extract_thumbnail(
             &source_time.to_string(),
             "-i",
             source_path.to_str().ok_or("Invalid media path")?,
+            "-vf",
+            "scale=w='min(iw,448)':h='min(ih,336)':force_original_aspect_ratio=decrease,format=rgb24",
             "-frames:v",
             "1",
             "-f",

@@ -19,7 +19,7 @@ export function FinishingPanel() {
     if (frame < clip.start || frame >= clip.start + clip.duration) { setError('Place the playhead inside the video clip to grab its frame.'); return; }
     setError(''); setThumbBusy(true);
     try {
-      const atSeconds = ((clip.sourceIn + (frame - clip.start) * f.speed) / project.settings.fps);
+      const atSeconds = (frame - clip.start) / project.settings.fps;
       setThumbnail(await invoke<string>('extract_thumbnail', { projectId: project.id, revision: project.revision, clipId: clip.id, atSeconds }));
     } catch (e) { setError(String(e)); } finally { setThumbBusy(false); }
   }
