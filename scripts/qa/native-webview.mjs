@@ -14,6 +14,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, expect } from '@playwright/test';
+import { QA_PORT as port } from './native-webview-config.mjs';
 
 assert.equal(process.platform, 'win32', 'Run on Windows WebView2');
 assert.equal(process.env.GITHUB_ACTIONS, 'true', 'Only use a disposable CI runner');
@@ -27,7 +28,6 @@ await fs.mkdir(outputArtifacts, { recursive: true });
 const original = path.join(root, 'source.mp4');
 const projectPath = path.join(root, 'native-qa.studiocut');
 const master = path.join(root, 'master.mp4');
-const profile = path.join(root, 'webview-profile');
 const title = 'Native qualification';
 const fixture = {
   schemaVersion: 1, id: randomUUID(), name: title, revision: 0, createdAt: Date.now(),
@@ -47,19 +47,15 @@ run(process.env.FFMPEG_PATH, [
   '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', original,
 ]);
 const unchanged = await fs.readFile(original);
+// The build-only config owns this loopback port. Fail closed if another
+// process already owns it; there is no dynamic attachment to other apps.
 const socket = net.createServer();
-socket.listen(0, '127.0.0.1');
+socket.listen(port, '127.0.0.1');
 await once(socket, 'listening');
-const port = socket.address().port;
 await new Promise((resolve, reject) => socket.close(error => error ? reject(error) : resolve()));
 const endpoint = `http://127.0.0.1:${port}`;
 const child = spawn(exe, [], {
   windowsHide: false,
-  env: {
-    ...process.env,
-    WEBVIEW2_USER_DATA_FOLDER: profile,
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`,
-  },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 const logs = [];
@@ -77,7 +73,7 @@ async function until(check, timeout, label) {
     try {
       const answer = await check();
       if (answer) return answer;
-    } catch (error) { last = error; }
+    } catch (error) { last = error.cause ?? error; }
     await delay(300);
   }
   throw new Error(`${label} timed out${last ? ': ' + String(last) : ''}`);
@@ -198,6 +194,13 @@ try {
   }, null, 2));
   console.log('Native WebView2 qualification passed: import/analysis/edit/save/reopen/render.');
 } catch (error) {
+  console.error('Native journey failed:', error);
+  // Useful evidence when the endpoint never opens (no DOM screenshot exists).
+  const diagnostics = spawnSync('powershell.exe', ['-NoProfile', '-Command',
+    "Get-Process studiocut-ai,msedgewebview2 -ErrorAction SilentlyContinue | Select-Object Id,MainWindowHandle,Path | Format-Table -AutoSize | Out-String"
+  ], { windowsHide: true, encoding: 'utf8', timeout: 15000 });
+  await fs.writeFile(path.join(outputArtifacts, 'native-startup.txt'),
+    String(error.stack ?? error) + '\n' + (diagnostics.stdout ?? '')).catch(() => {});
   if (page) await page.screenshot({ path: path.join(outputArtifacts, 'native-failure.png') }).catch(() => {});
   throw error;
 } finally {

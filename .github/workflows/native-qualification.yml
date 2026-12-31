@@ -8,7 +8,7 @@ on:
     branches: [upgrade/ai-editing-os]
     paths:
       - '.github/workflows/native-qualification.yml'
-      - 'scripts/qa/native-webview.mjs'
+      - 'scripts/qa/native-webview*.mjs'
       - 'src/**'
       - 'src-tauri/**'
       - 'package-lock.json'
@@ -40,8 +40,15 @@ jobs:
           Copy-Item "$env:RUNNER_TEMP/native-ffmpeg/*/bin/ffmpeg.exe" 'src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe'
           Copy-Item "$env:RUNNER_TEMP/native-ffmpeg/*/bin/ffprobe.exe" 'src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe'
       - run: npm ci
+      - name: Prepare isolated native QA build config
+        env:
+          STUDIOCUT_NATIVE_QA: '1'
+        run: |
+          node --test scripts/qa/native-webview-config.test.mjs
+          node scripts/qa/native-webview-config.mjs
       - name: Build native debug app with packaged web assets
-        run: npx tauri build --debug --no-bundle
+        shell: pwsh
+        run: npx tauri build --debug --no-bundle --config "$env:RUNNER_TEMP/studiocut-native-qa-config.json"
       - name: Exercise real WebView2 UI and IPC
         env:
           STUDIOCUT_NATIVE_QA: '1'
