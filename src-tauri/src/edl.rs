@@ -191,6 +191,28 @@ pub enum Operation {
         clip_id: Uuid,
         caption: Caption,
     },
+    Grade {
+        #[serde(alias = "clip_id")]
+        clip_id: Uuid,
+        brightness: f64,
+        contrast: f64,
+        saturation: f64,
+        balance: [f64; 3],
+    },
+    Transform {
+        #[serde(alias = "clip_id")]
+        clip_id: Uuid,
+        keys: Vec<crate::finishing::TransformKey>,
+    },
+    AudioFinish {
+        #[serde(alias = "clip_id")]
+        clip_id: Uuid,
+        denoise: bool,
+        level: bool,
+        role: String,
+        auto_duck: bool,
+        gain: f64,
+    },
 }
 pub fn parse(text: &str) -> Result<Edl, String> {
     if text.len() > 262144 {
@@ -282,6 +304,9 @@ pub fn compile(project: &Project, edl: &Edl) -> Result<Project, String> {
                     || (matches!(op, Operation::Captions { .. }) && track.kind != "caption")
                 {
                     return Err("Placement requires the matching track kind".into());
+                }
+                if clip.effects.as_ref().is_some_and(|e| e.finishing.is_some()) {
+                    next.schema_version = 6;
                 }
                 track.clips.push(clip.clone());
             }
@@ -414,6 +439,68 @@ pub fn compile(project: &Project, edl: &Edl) -> Result<Project, String> {
             Operation::CaptionStyle { clip_id, caption } => {
                 let (t, c) = targets(&next, *clip_id, false)?[0];
                 next.tracks[t].clips[c].caption = Some(caption.clone());
+            }
+            Operation::Grade { clip_id, .. }
+            | Operation::Transform { clip_id, .. }
+            | Operation::AudioFinish { clip_id, .. } => {
+                let (t, c) = targets(&next, *clip_id, false)?[0];
+                let kind = if matches!(op, Operation::AudioFinish { .. }) {
+                    "audio"
+                } else {
+                    "video"
+                };
+                let track = &mut next.tracks[t];
+                if track.kind != kind {
+                    return Err("Finishing requires the matching track kind".into());
+                }
+                let clip = &mut track.clips[c];
+                let asset = next
+                    .assets
+                    .iter()
+                    .find(|a| a.id == clip.asset_id)
+                    .ok_or("Clip asset not found")?;
+                let max = if asset.kind == "image" {
+                    21600 * next.settings.fps
+                } else {
+                    (asset.duration.unwrap_or(0.0) * next.settings.fps as f64).floor() as u32
+                };
+                let finishing = clip
+                    .effects
+                    .get_or_insert_with(Effects::default)
+                    .finishing
+                    .get_or_insert_with(crate::finishing::Finishing::default);
+                match op {
+                    Operation::Grade {
+                        brightness,
+                        contrast,
+                        saturation,
+                        balance,
+                        ..
+                    } => {
+                        finishing.brightness = *brightness;
+                        finishing.contrast = *contrast;
+                        finishing.saturation = *saturation;
+                        finishing.balance = *balance;
+                    }
+                    Operation::Transform { keys, .. } => finishing.transforms = keys.clone(),
+                    Operation::AudioFinish {
+                        denoise,
+                        level,
+                        role,
+                        auto_duck,
+                        gain,
+                        ..
+                    } => {
+                        finishing.denoise = *denoise;
+                        finishing.level = *level;
+                        finishing.role = role.clone();
+                        finishing.auto_duck = *auto_duck;
+                        finishing.gain = *gain;
+                    }
+                    _ => unreachable!("matched finishing operation"),
+                }
+                finishing.validate(kind, max)?;
+                next.schema_version = 6;
             }
         }
         for track in &mut next.tracks {

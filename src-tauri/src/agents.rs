@@ -355,6 +355,23 @@ pub fn qa_validate(project: &Project, edl: &Edl) -> (Vec<Operation>, Vec<QaDrop>
                     check_keys(keys, clip, project, false)
                 }
             }),
+            Operation::Grade { clip_id, .. }
+            | Operation::Transform { clip_id, .. }
+            | Operation::AudioFinish { clip_id, .. } => {
+                check_clip(project, *clip_id).or_else(|| {
+                    let (ti, _) = find_clip(project, *clip_id)?;
+                    let kind = if matches!(op, Operation::AudioFinish { .. }) {
+                        "audio"
+                    } else {
+                        "video"
+                    };
+                    if project.tracks[ti].kind != kind {
+                        Some("Finishing requires matching track kind".into())
+                    } else {
+                        None
+                    }
+                })
+            }
             Operation::CaptionStyle { clip_id, .. } => {
                 check_clip(project, *clip_id).or_else(|| {
                     let (ti, _) = find_clip(project, *clip_id)?;

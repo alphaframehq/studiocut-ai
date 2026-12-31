@@ -81,6 +81,50 @@ fn atomic_approval_undo_persistence_and_stale_rejection() {
     assert_eq!(p.tracks[0].clips[0].start, 30);
 }
 #[test]
+fn actual_ai_finishing_preserves_effects_and_undoes_as_a_single_change() {
+    let (_temp, p) = fixture();
+    let video = p.tracks[0].clips[0].id;
+    let audio = p.tracks[1].clips[0].id;
+    let proposal = edl(
+        &p,
+        json!([
+            {"type":"lut","clipId":video,"preset":"cool"},
+            {"type":"grade","clipId":video,"brightness":0.1,"contrast":1.2,"saturation":0.8,"balance":[0.1,0.0,-0.1]},
+            {"type":"transform","clipId":video,"keys":[{"frame":30,"scale":1.1,"x":0.2,"y":0.0,"opacity":0.6}]},
+            {"type":"audioFinish","clipId":audio,"denoise":true,"level":true,"role":"voice","autoDuck":false,"gain":0.8}
+        ]),
+    );
+    let (kept, dropped) = studiocut_ai::agents::qa_validate(&p, &proposal);
+    assert_eq!(kept.len(), 4);
+    assert!(dropped.is_empty());
+    let mut history = History::default();
+    let next = edl::apply(&p, &proposal, &mut history).unwrap();
+    assert_eq!(next.schema_version, 6);
+    let effects = next.tracks[0].clips[0].effects.as_ref().unwrap();
+    assert_eq!(effects.lut, Some(edl::Lut::Cool));
+    let finish = effects.finishing.as_ref().unwrap();
+    assert_eq!(finish.brightness, 0.1);
+    assert_eq!(finish.transforms[0].opacity, 0.6);
+    let a = next.tracks[1].clips[0]
+        .effects
+        .as_ref()
+        .unwrap()
+        .finishing
+        .as_ref()
+        .unwrap();
+    assert!(a.denoise && a.level);
+    assert_eq!(a.gain, 0.8);
+    assert_eq!(
+        next.tracks[0].clips[0].link_id,
+        next.tracks[1].clips[0].link_id
+    );
+    assert!(edl::compile(&next, &proposal).is_err());
+    let undone = history.travel(&next, true).unwrap();
+    assert_eq!(undone.tracks, p.tracks);
+    assert_eq!(history.travel(&undone, false).unwrap().tracks, next.tracks);
+}
+
+#[test]
 fn edl_golden_contracts_and_typescript_parity() {
     let (temp, p) = fixture();
     let id = p.tracks[0].clips[0].id;
@@ -162,6 +206,48 @@ fn edl_golden_contracts_and_typescript_parity() {
         (vec![json!({"type":"move","clipId":id,"start":0.5})], false),
         (
             vec![json!({"type":"move","clipId":id,"start":10,"secret":"not allowed"})],
+            false,
+        ),
+        (
+            vec![
+                json!({"type":"grade","clipId":id,"brightness":0.1,"contrast":1.2,"saturation":0.8,"balance":[0.1,0.0,-0.1]}),
+            ],
+            true,
+        ),
+        (
+            vec![
+                json!({"type":"transform","clipId":id,"keys":[{"frame":30,"scale":1.2,"x":0.1,"y":0.0,"opacity":0.5}]}),
+            ],
+            true,
+        ),
+        (
+            vec![
+                json!({"type":"audioFinish","clipId":audio,"denoise":true,"level":true,"role":"voice","autoDuck":false,"gain":0.9}),
+            ],
+            true,
+        ),
+        (
+            vec![
+                json!({"type":"grade","clipId":audio,"brightness":0.1,"contrast":1.0,"saturation":1.0,"balance":[0,0,0]}),
+            ],
+            false,
+        ),
+        (
+            vec![
+                json!({"type":"grade","clipId":id,"brightness":2.0,"contrast":1.0,"saturation":1.0,"balance":[0,0,0]}),
+            ],
+            false,
+        ),
+        (
+            vec![
+                json!({"type":"transform","clipId":id,"keys":[{"frame":100000,"scale":1.0,"x":0.0,"y":0.0,"opacity":0.5}]}),
+            ],
+            false,
+        ),
+        (
+            vec![
+                json!({"type":"audioFinish","clipId":audio,"denoise":false,"level":false,"role":"voice","autoDuck":true,"gain":1.0}),
+            ],
             false,
         ),
         (vec![json!({"type":"execute","command":"shell"})], false),

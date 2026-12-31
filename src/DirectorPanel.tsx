@@ -40,8 +40,8 @@ import './director.css';
 
 import {
   capabilities, modelSupportsVision, readRoutes, writeRoutes, resolveCrew, roleNames,
-  validateRoute, readCheckpoint, writeCheckpoint,
-  type CrewRole, type RoleRoutes, type CrewCheckpoint, type Provider, type DirectorConfig as Config,
+  validateRoute, readCheckpoint, writeCheckpoint, monitorRows, transitionMonitor, blockWaiting, failureState,
+  type CrewRole, type RoleRoutes, type CrewCheckpoint, type MonitorRow, type Provider, type DirectorConfig as Config,
 } from './directorRuntime';
 
 type Trace = {
@@ -120,6 +120,7 @@ export function DirectorPanel() {
   const [includeContext, setIncludeContext] = useState(false);
   const [crew, setCrew] = useState(false);
   const [routes, setRoutes] = useState<RoleRoutes>(() => readRoutes(project?.id ?? ''));
+  const [monitor, setMonitor] = useState<MonitorRow[] | null>(null);
   const [routeWarning, setRouteWarning] = useState('');
   const [checkpoint, setCheckpoint] = useState<CrewCheckpoint | null>(() => project ? readCheckpoint(project) : null);
   const [sharePreferences, setSharePreferences] = useState(true);
@@ -201,6 +202,7 @@ export function DirectorPanel() {
     setConsent(false);
     setMemory(readMemory(project?.id ?? ''));
     setRoutes(readRoutes(project?.id ?? ''));
+    setMonitor(null);
     setCheckpoint(project ? readCheckpoint(project) : null);
     setContext(null);
     setProposal(null);
@@ -495,6 +497,7 @@ export function DirectorPanel() {
     proposal && (proposal.edl.projectId !== project.id || proposal.edl.baseRevision !== project.revision);
   const cloud = config.provider !== 'ollama';
   const runRoutes = resolveCrew(config, routes, crew);
+  const visibleMonitor = monitor ?? monitorRows(runRoutes);
   const runCloud = runRoutes.some((r) => r.config.provider !== 'ollama');
   const requestCloud = cloud || runCloud;
   const tokenAllowance = runRoutes.reduce((sum, r) => sum + r.config.maxTokens, 0);
@@ -641,7 +644,12 @@ export function DirectorPanel() {
         refreshFeedback();
       }
       if (runCloud && !consent) throw new Error('Confirm provider access before sending.');
-      for (const route of runRoutes) validateRoute(route.config);
+      const initialRows = monitorRows(runRoutes, true);
+      setMonitor(initialRows);
+      if (initialRows.some(r => r.state === 'Blocked')) {
+        setMonitor(blockWaiting(initialRows, 'Not started: another role has invalid setup.'));
+        throw new Error('Check blocked role setup before running.');
+      }
       const learned = sharePreferences ? buildLearnedPreferences() : '';
       setMessages((m) => [...m.slice(-15), { role: 'You', text }]);
       setTitles(null);
@@ -656,6 +664,8 @@ export function DirectorPanel() {
       if (crew) saveCheckpoint(null);
       let previous = effectiveContinuing;
       let result: Proposal | null = null;
+      let active = -1;
+      try {
       for (let i = 0; i < workflow.length; i++) {
         const [label, role] = workflow[i];
         const passConfig = configs[i];
@@ -669,6 +679,8 @@ export function DirectorPanel() {
                 includeContext ? contextData : { notes: '', references: [], preferences: [], scan: undefined },
               )
             : text;
+        active = i;
+        setMonitor(rows => rows && transitionMonitor(rows, i, 'Working', 'Waiting for configured model; no edits applied.'));
         setPhase(label);
         const next: Proposal = await invoke('director_propose', {
           projectId: project.id,
@@ -706,7 +718,18 @@ export function DirectorPanel() {
           setDrafts((d) => [...d, { label, result: next }]);
           saveCheckpoint({ label, edl: next.edl, proposalId: previous.id, at: Date.now() });
         }
+        setMonitor(rows => rows && transitionMonitor(rows, i, 'Completed',
+          next.edl.operations.length + ' valid edits · ' + (next.qaDropped?.length ?? 0) + ' QA drops.'));
+        active = -1;
         if (stop.current) throw new Error('Stopped after validating this request. No edits applied; review the saved crew draft.');
+      }
+      } catch (e) {
+        const reason = String(e);
+        setMonitor(rows => rows && blockWaiting(
+          active < 0 ? rows : transitionMonitor(rows, active, failureState(reason), reason),
+          stop.current ? 'Stopped before request; no provider call made.' : 'Not started because an earlier pass did not finish.'
+        ));
+        throw e;
       }
       if (!result) return;
       showReview(result);
@@ -981,10 +1004,30 @@ export function DirectorPanel() {
                   Input, reasoning, rate-limit retries and provider pricing can add cost. This is not a monetary cap.</p>
               </details>
             )}
+            <section aria-label="Crew Monitor" className="director-notice">
+              <h4>Crew Monitor</h4>
+              {visibleMonitor.map(row => (
+                <div key={row.role} data-testid={'crew-' + row.role} aria-live="polite">
+                  <strong>{row.role}</strong> · <span>{row.state}</span>
+                  <p>{row.config.provider} / {row.config.model || 'No model selected'} · {row.task}</p>
+                  <p>{row.detail}</p>
+                  {(row.startedAt || row.endedAt) && <small>
+                    {row.startedAt && 'Started ' + new Date(row.startedAt).toLocaleTimeString()}
+                    {row.endedAt && ' · Ended ' + new Date(row.endedAt).toLocaleTimeString()}
+                  </small>}
+                </div>
+              ))}
+              {monitor && !working && monitor.some(r => r.state === 'Blocked' || r.state === 'Failed') &&
+                <p>Review the completed draft if available. Change a blocked role in Setup or adjust its route, then
+                  approve the next run again. Nothing retries automatically.</p>}
+              {monitor && !working && <button className="button secondary" onClick={() => setMonitor(null)}>
+                Show current setup
+              </button>}
+            </section>
             {routeWarning && <p role="alert">{routeWarning}</p>}
             {checkpoint && checkpoint.edl.baseRevision === project.revision && (
               <div className="director-notice">
-                <p>Saved crew checkpoint: {checkpoint.label} · revision {checkpoint.edl.baseRevision}. No edits applied.</p>
+                <p>Saved crew checkpoint: {checkpoint.label} · Completed draft, not applied · revision {checkpoint.edl.baseRevision} · {new Date(checkpoint.at).toLocaleString()}.</p>
                 <button className="button secondary" disabled={working}
                   onClick={() => void task(async () => {
                     const recovered = readCheckpoint(project);

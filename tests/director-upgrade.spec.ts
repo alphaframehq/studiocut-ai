@@ -76,7 +76,8 @@ async function native(page: Page) {
         if (cmd === 'gemini_live_token') return 'mock-session';
         if (cmd === 'director_propose') {
           const n = w.calls.filter((v: any) => v.cmd === cmd).length;
-          if (w.failAt === n) throw new Error('Simulated failure');
+          if (w.holdAt === n) await new Promise<void>(resolve => { w.releasePass = resolve; });
+          if (w.failAt === n) throw new Error(w.failureMessage || 'Simulated failure');
           return {
             id: 'pass' + n,
             edl: {
@@ -140,6 +141,8 @@ test('crew routes stay explicit and checkpoint survives reopen without model cal
   await page.getByLabel(/I approve sending/).check();
   await button(page, 'Run three passes').click();
   await expect(page.getByRole('heading', {name: 'Pass 3'})).toBeVisible();
+  for (const role of ['Picture editor','Sound & color','Continuity editor'])
+    await expect(page.getByTestId('crew-' + role)).toContainText('Completed');
   const req = await page.evaluate(() => (window as any).calls.filter((c:any) => c.cmd === 'director_propose').map((c:any) => c.args));
   expect(req.map((r:any) => r.config.provider)).toEqual(['openai', 'ollama', 'ollama']);
   expect(req[1].previousProposalId).toBe('pass1');
@@ -183,4 +186,31 @@ test('crew capability and checkpoint contracts fail closed', async () => {
     if(prior) Object.defineProperty(globalThis,'localStorage',prior);
     else Reflect.deleteProperty(globalThis,'localStorage');
   }
+});
+
+for (const stop of [false, true]) test('crew monitor preserves observed states when ' + (stop ? 'stopped' : 'a provider blocks'), async ({page}) => {
+  await native(page);
+  await page.getByRole('link', {name:'AI Director'}).click();
+  await page.getByLabel(/Three passes/).check();
+  await page.getByLabel('Editing goal').fill('Continuity');
+  await page.evaluate(stop => {
+    (window as any).holdAt = 2;
+    if (!stop) {
+      (window as any).failAt = 2;
+      (window as any).failureMessage = 'No gemini credential. Save one in OS storage.';
+    }
+  }, stop);
+  await page.getByLabel(/I approve sending/).check();
+  await button(page,'Run three passes').click();
+  await expect(page.getByTestId('crew-Picture editor')).toContainText('Completed');
+  await expect(page.getByTestId('crew-Sound & color')).toContainText('Working');
+  await expect(page.getByTestId('crew-Continuity editor')).toContainText('Waiting');
+  if (stop) await button(page,'Stop after request').click();
+  await page.evaluate(() => (window as any).releasePass());
+  await expect(page.getByTestId('crew-Sound & color')).toContainText(stop ? 'Completed' : 'Blocked');
+  await expect(page.getByTestId('crew-Continuity editor')).toContainText('Blocked');
+  await button(page, 'Review saved crew draft').click();
+  await expect(page.getByRole('heading',{name:stop ? 'Pass 2' : 'Pass 1'})).toBeVisible();
+  const count = await page.evaluate(() => (window as any).calls.filter((c:any)=>c.cmd==='director_propose').length);
+  expect(count).toBe(2);
 });

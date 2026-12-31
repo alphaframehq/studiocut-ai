@@ -109,3 +109,42 @@ export function writeCheckpoint(id: string, checkpoint: CrewCheckpoint | null) {
     return true;
   } catch { return false; }
 }
+
+// The monitor describes observed run transitions, not provider-reported progress.
+export type MonitorState = 'Ready' | 'Waiting' | 'Working' | 'Blocked' | 'Failed' | 'Completed';
+export type MonitorRow = {
+  role: string; config: DirectorConfig; state: MonitorState; task: string;
+  startedAt?: number; endedAt?: number; detail: string;
+};
+export function monitorRows(routes: { role: string; config: DirectorConfig }[], queued = false): MonitorRow[] {
+  return routes.map(({ role, config }) => {
+    try {
+      validateRoute(config);
+      return { role, config, state: queued ? 'Waiting' : 'Ready',
+        task: queued ? 'Queued for its turn' : 'Awaiting run approval',
+        detail: config.provider === 'ollama' ? 'Local endpoint; connection checked at request.' :
+          'Configured; credentials and model access checked at request.' };
+    } catch (e) {
+      return { role, config, state: 'Blocked', task: 'Check setup', detail: String(e) };
+    }
+  });
+}
+export function transitionMonitor(rows: MonitorRow[], index: number, state: MonitorState, detail: string, now = Date.now()): MonitorRow[] {
+  return rows.map((r, i) => i !== index ? r : {
+    ...r, state, detail,
+    task: state === 'Working' ? 'Requesting and validating edit draft' :
+      state === 'Completed' ? 'Draft validated (not applied)' :
+      state === 'Blocked' || state === 'Failed' ? 'Needs review' : r.task,
+    ...(state === 'Working' ? { startedAt: now, endedAt: undefined } : {}),
+    ...(state === 'Completed' || state === 'Failed' || state === 'Blocked' ? { endedAt: now } : {}),
+  });
+}
+export function blockWaiting(rows: MonitorRow[], detail: string, now = Date.now()): MonitorRow[] {
+  return rows.map(r => r.state === 'Waiting' || r.state === 'Ready' ? {
+    ...r, state: 'Blocked', detail, task: 'Not started', endedAt: now,
+  } : r);
+}
+export function failureState(message: string): 'Blocked' | 'Failed' {
+  return /credential|HTTP (401|403|429)\b|license required|invalid provider endpoint|model and 256|model access/i.test(message)
+    ? 'Blocked' : 'Failed';
+}
