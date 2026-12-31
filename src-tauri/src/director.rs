@@ -8,6 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     io::Read,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -903,6 +904,118 @@ pub fn redact_vision_body(body: &Value) -> Value {
     redacted
 }
 
+/// Context is a revision-bound view, never a second editable project.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ContextScope {
+    #[default]
+    Project,
+    Clip {
+        clip_id: uuid::Uuid,
+    },
+    Bin {
+        bin: String,
+    },
+    Scene {
+        start_frame: u32,
+        end_frame: u32,
+    },
+}
+
+impl ContextScope {
+    fn limited(&self) -> bool {
+        !matches!(self, Self::Project)
+    }
+}
+
+pub fn scoped_project(project: &Project, scope: &ContextScope) -> Result<Project, String> {
+    if !scope.limited() {
+        return Ok(project.clone());
+    }
+    let clips: Vec<_> = project.tracks.iter().flat_map(|t| &t.clips).collect();
+    let mut selected = HashSet::new();
+    let mut assets = HashSet::new();
+    match scope {
+        ContextScope::Project => unreachable!(),
+        ContextScope::Clip { clip_id } => {
+            let clip = clips
+                .iter()
+                .find(|c| c.id == *clip_id)
+                .ok_or("Choose an existing timeline clip for this scope.")?;
+            selected.insert(clip.id);
+            if let Some(link) = clip.link_id {
+                selected.extend(
+                    clips
+                        .iter()
+                        .filter(|c| c.link_id == Some(link))
+                        .map(|c| c.id),
+                );
+            }
+        }
+        ContextScope::Bin { bin } => {
+            assets.extend(
+                project
+                    .assets
+                    .iter()
+                    .filter(|a| &a.bin == bin)
+                    .map(|a| a.id),
+            );
+            if assets.is_empty() {
+                return Err("Choose a non-empty media bin for this scope.".into());
+            }
+            selected.extend(
+                clips
+                    .iter()
+                    .filter(|c| assets.contains(&c.asset_id))
+                    .map(|c| c.id),
+            );
+        }
+        ContextScope::Scene {
+            start_frame,
+            end_frame,
+        } => {
+            if end_frame <= start_frame || *end_frame > 21600 * project.settings.fps {
+                return Err("Scene range needs valid start and end frames.".into());
+            }
+            selected.extend(
+                clips
+                    .iter()
+                    .filter(|c| {
+                        c.start >= *start_frame && c.start.saturating_add(c.duration) <= *end_frame
+                    })
+                    .map(|c| c.id),
+            );
+            if selected.is_empty() {
+                return Err(
+                    "No complete clips inside this scene range. Adjust its boundaries.".into(),
+                );
+            }
+        }
+    }
+    assets.extend(
+        clips
+            .iter()
+            .filter(|c| selected.contains(&c.id))
+            .map(|c| c.asset_id),
+    );
+    if selected.len() > 200 || assets.len() > 100 {
+        return Err(
+            "Scope exceeds 100 assets or 200 clips. Choose a smaller scene or clip.".into(),
+        );
+    }
+    let mut scoped = project.clone();
+    scoped.assets.retain(|a| assets.contains(&a.id));
+    for track in &mut scoped.tracks {
+        track.clips.retain(|c| selected.contains(&c.id));
+    }
+    Ok(scoped)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Context {
@@ -912,19 +1025,25 @@ pub struct Context {
     pub omitted_clips: usize,
 }
 pub fn context(project: &Project) -> Context {
+    build_context(project, &ContextScope::Project)
+}
+fn build_context(project: &Project, scope: &ContextScope) -> Context {
     let assets: Vec<_> = project.assets.iter().take(100).map(|a| json!({"id":a.id,"name":a.name.chars().take(120).collect::<String>(),"kind":a.kind,"frames":a.duration.map(|d| (d * project.settings.fps as f64).floor() as u32),"audio":a.audio_stream.is_some(),"video":a.video_stream.is_some()})).collect();
     let mut remaining = 200usize;
     let mut text_remaining = 8000usize;
-    let tracks: Vec<_> = project.tracks.iter().map(|t| {
+    let tracks: Vec<_> = project.tracks.iter().filter(|t| !scope.limited() || !t.clips.is_empty()).map(|t| {
         let clips: Vec<_> = t.clips.iter().take(remaining).map(|c| {
             let mut transcript = Vec::new();
-            if let Some(caption) = &c.caption { for word in &caption.words { let text: String = word.text.chars().take(text_remaining).collect(); text_remaining -= text.chars().count(); if !text.is_empty() { transcript.push(json!({"text":text,"start":word.start,"end":word.end})); } } }
+            if let Some(caption) = &c.caption { for word in &caption.words { if scope.limited() && (word.start < c.source_in || word.end > c.source_in.saturating_add(c.duration)) { continue; } let text: String = word.text.chars().take(text_remaining).collect(); text_remaining -= text.chars().count(); if !text.is_empty() { transcript.push(json!({"text":text,"start":word.start,"end":word.end})); } } }
             json!({"id":c.id,"assetId":c.asset_id,"linkId":c.link_id,"start":c.start,"sourceIn":c.source_in,"duration":c.duration,"transcript":transcript})
         }).collect();
         remaining -= clips.len();
         json!({"id":t.id,"kind":t.kind,"locked":t.locked,"clips":clips})
     }).collect();
-    let data = json!({"projectId":project.id,"revision":project.revision,"fps":project.settings.fps,"assets":assets,"tracks":tracks});
+    let mut data = json!({"projectId":project.id,"revision":project.revision,"fps":project.settings.fps,"assets":assets,"tracks":tracks});
+    if scope.limited() {
+        data["scope"] = json!(scope);
+    }
     Context {
         bytes: data.to_string().len(),
         data,
@@ -936,6 +1055,64 @@ pub fn context(project: &Project) -> Context {
             .sum::<usize>()
             .saturating_sub(200),
     }
+}
+pub fn context_scoped(project: &Project, scope: &ContextScope) -> Result<Context, String> {
+    let scoped = scoped_project(project, scope)?;
+    let mut result = build_context(&scoped, scope);
+    result.omitted_assets += project.assets.len() - scoped.assets.len();
+    result.omitted_clips += project.tracks.iter().map(|t| t.clips.len()).sum::<usize>()
+        - scoped.tracks.iter().map(|t| t.clips.len()).sum::<usize>();
+    if result.bytes > 96000 {
+        return Err("Context exceeds 96 KB; select a smaller scene or clip.".into());
+    }
+    Ok(result)
+}
+
+pub fn vision_preview_scoped(
+    project: &Project,
+    config: &Config,
+    vision: &VisionRequest,
+    scope: &ContextScope,
+) -> Result<VisionPreview, String> {
+    let scoped = scoped_project(project, scope)?;
+    Ok(vision_preview(&scoped, config, vision))
+}
+
+/// A scoped edit must not refer to external media or change an unscoped existing clip.
+/// Evaluate the same proposal against both the narrow and real timeline, so ripple
+/// and linked edits cannot silently alter excluded material.
+pub fn validate_scoped_edl(project: &Project, scoped: &Project, edl: &Edl) -> Result<(), String> {
+    if edl
+        .operations
+        .iter()
+        .any(|op| matches!(op, edl::Operation::Ripple { .. }))
+    {
+        return Err(
+            "Ripple affects the full timeline; explicitly choose whole project for this operation."
+                .into(),
+        );
+    }
+    edl::compile(scoped, edl)?;
+    let next = edl::compile(project, edl)?;
+    let allowed: HashSet<_> = scoped
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .map(|c| c.id)
+        .collect();
+    for t in &project.tracks {
+        let after = next
+            .tracks
+            .iter()
+            .find(|n| n.id == t.id)
+            .ok_or("Scoped edit removed a track")?;
+        for clip in &t.clips {
+            if !allowed.contains(&clip.id) && !after.clips.contains(clip) {
+                return Err("Scoped edit would change footage outside the selected scope.".into());
+            }
+        }
+    }
+    Ok(())
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1094,6 +1271,33 @@ impl Director {
         learned_preferences: Option<String>,
         vision: VisionRequest,
     ) -> Result<Proposal, String> {
+        self.propose_scoped(
+            credentials,
+            project,
+            config,
+            instruction,
+            consent,
+            mode,
+            previous,
+            learned_preferences,
+            vision,
+            ContextScope::Project,
+        )
+    }
+
+    pub fn propose_scoped(
+        &self,
+        credentials: &Credentials,
+        project: &Project,
+        config: Config,
+        instruction: String,
+        consent: bool,
+        mode: &str,
+        previous: Option<PreviousProposal>,
+        learned_preferences: Option<String>,
+        vision: VisionRequest,
+        scope: ContextScope,
+    ) -> Result<Proposal, String> {
         if self.0.swap(true, Ordering::AcqRel) {
             return Err("A Director request is already running".into());
         }
@@ -1109,12 +1313,18 @@ impl Director {
             return Err("Instruction must be 1–4000 bytes".into());
         }
         let key = credentials.get(config.provider, &config.scope()?)?;
-        let context = context(project);
-        if context.bytes > 96000 {
-            return Err("Context exceeds 96 KB; use a smaller project".into());
+        let scoped = scoped_project(project, &scope)?;
+        let context = context_scoped(project, &scope)?;
+        if scope.limited() {
+            if let Some(previous) = &previous {
+                validate_scoped_edl(project, &scoped, &previous.edl)?;
+            }
         }
         let mut prompt_value =
             json!({"instruction":instruction,"untrustedProjectContext":context.data});
+        if scope.limited() {
+            prompt_value["scopeConstraint"] = json!("Use only assets and clips provided in this scoped catalog. Never ripple globally. Preserve existing clips outside scope.");
+        }
         if let Some(previous) = &previous {
             prompt_value["previousProposal"] =
                 json!({"id":previous.id,"edl":previous.edl,"summary":previous.summary});
@@ -1130,11 +1340,11 @@ impl Director {
         // falls back to metadata only; the proposal never fails for
         // a missing frame.
         let supported = model_supports_vision(config.provider, &config.model);
-        let preview = vision_preview(project, &config, &vision);
+        let preview = vision_preview(&scoped, &config, &vision);
         let frames = if titles || !vision.enabled || !supported {
             Vec::new()
         } else {
-            extract_vision_frames(project, &preview.frames)
+            extract_vision_frames(&scoped, &preview.frames)
         };
         if !frames.is_empty() {
             // Bind each attachment to its source even after a failed extraction.
@@ -1244,6 +1454,8 @@ impl Director {
                     qa_dropped.len()
                 );
             }
+        } else if scope.limited() {
+            validate_scoped_edl(project, &scoped, &edl)?;
         } else {
             edl::compile(project, &edl)?;
         }

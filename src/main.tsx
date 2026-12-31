@@ -7,9 +7,9 @@ import './styles.css';
 import './analysis.css';
 import { Projects, Studio } from './Studio';
 import { currentRoute, routeForProject, studioHref } from './routes';
-import { emptyHistory } from './timeline';
 import { ExportModal } from './ExportModal';
 import { SettingsModal } from './SettingsModal';
+import { JobTray } from './JobTray';
 import './studio.css';
 
 /** Last-resort guard: a render crash must never take the whole app (and
@@ -52,6 +52,7 @@ function App() {
     message,
     error,
     createProject,
+    closeProject: closeProjectSession,
     openProject,
     openProjectByPath,
     saveProject,
@@ -142,9 +143,8 @@ function App() {
   }, [project, projectPath, saved, locked, autosave, autosaveFailed]);
   const mayReplace = () =>
     !locked && (!project || saved || window.confirm('Continue without saving your current changes?'));
-  const closeProject = () => {
-    if (!mayReplace()) return;
-    useProject.setState({ project: null, projectPath: null, saved: true, history: emptyHistory(), selected: null, playing: false, frame: 0, message: 'Project session closed.', error: '' });
+  const closeProject = async () => {
+    if (!mayReplace() || !(await closeProjectSession())) return;
     pendingDeepLink.current = null;
     location.hash = '#/projects';
     setRoute({ stage: 'projects' });
@@ -181,6 +181,7 @@ function App() {
         )}
         <div className="file-actions">
           <SettingsModal />
+          <JobTray />
           {!home && (
             <>
               <button

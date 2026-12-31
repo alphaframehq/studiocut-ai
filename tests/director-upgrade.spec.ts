@@ -214,3 +214,96 @@ for (const stop of [false, true]) test('crew monitor preserves observed states w
   const count = await page.evaluate(() => (window as any).calls.filter((c:any)=>c.cmd==='director_propose').length);
   expect(count).toBe(2);
 });
+
+test('late scene scopes preserve IDs and keep unrelated sources out of catalog and assembly', async () => {
+  const { outboundCatalog, scopedProject } = await import('../src/directorScope');
+  const { assemble, projectBrief } = await import('../src/studioAgent');
+  const p = structuredClone(project) as import('../src/project').Project;
+  const early = {...p.assets[0],name:'Private footage',bin:'earlier',audioStream:null};
+  const late = {...early,id:crypto.randomUUID(),name:'Late footage',bin:'late'};
+  p.assets = [early,late];
+  const clips = Array.from({length:205},(_,i)=>({ id:crypto.randomUUID(), assetId:i===204?late.id:early.id,
+    linkId:null,start:i*4,sourceIn:10,duration:4 }));
+  p.tracks = [{id:crypto.randomUUID(),name:'Picture',kind:'video',locked:false,muted:false,solo:false,clips}];
+  const target = clips[204];
+  const cap = {...target,id:crypto.randomUUID(),caption:{preset:'minimal' as const,timing:'word' as const,
+    words:[{text:'Excluded earlier dialogue',start:0,end:2},{text:'In scope',start:10,end:12}]}};
+  p.tracks.push({id:crypto.randomUUID(),name:'Captions',kind:'caption',locked:false,muted:false,solo:false,clips:[cap]});
+  const scope = {kind:'scene',startFrame:816,endFrame:820} as const;
+  const preview = outboundCatalog(p,scope);
+  const blob = JSON.stringify(preview.data);
+  expect(blob).toContain(target.id);
+  expect(blob).toContain('In scope');
+  expect(blob).not.toContain('Excluded earlier dialogue');
+  expect(blob).not.toContain('Private footage');
+  expect(blob).not.toContain(early.id);
+  expect(blob).not.toContain('/media/');
+  expect(preview.omittedClips).toBe(204);
+  const refs = projectBrief(scopedProject(p,scope),{notes:'',references:[clips[0].id,target.id],decisions:[]},
+    {clipId:clips[0].id, revision:p.revision,unavailable:[]});
+  expect(refs.references.map(r=>r.clipId)).toEqual([target.id]);
+  expect(refs.scan).toBeUndefined();
+  const draft=assemble(p,scope);
+  expect(draft.projectId).toBe(p.id);
+  const inserts = draft.operations.filter(op=>op.type==='insert');
+  expect(inserts).toHaveLength(1);
+  expect(inserts[0].clip.assetId).toBe(late.id);
+  expect(inserts[0].clip.sourceIn).toBe(10);
+  expect(inserts[0].clip.duration).toBe(4);
+  expect(inserts[0].clip.start).toBe(820);
+  expect(()=>outboundCatalog(p,{kind:'bin',bin:'earlier'})).toThrow(/200 clips/);
+  expect(()=>outboundCatalog(p,{kind:'scene',startFrame:817,endFrame:820})).toThrow(/No complete clips/);
+});
+
+test('explicit scope changes consent and is sent to the proposal transport', async ({page}) => {
+  await native(page);
+  await page.getByRole('link', {name:'AI Director'}).click();
+  await page.getByLabel('Editing goal').fill('Use only this bin');
+  await page.getByLabel(/I approve sending/).check();
+  await page.getByLabel('Context and assembly scope').selectOption('bin');
+  await expect(page.getByLabel(/I approve sending/)).not.toBeChecked();
+  await expect(button(page,'Generate edit proposal')).toBeDisabled();
+  await page.getByText('Review outbound catalog, brief, model recipients and limits').click();
+  await page.getByText(/Catalog and transcript/).click();
+  await expect(page.getByText(/"scope":/)).toContainText('"kind": "bin"');
+  await page.getByLabel(/I approve sending/).check();
+  await button(page,'Generate edit proposal').click();
+  await expect(page.getByRole('heading',{name:'Pass 1'})).toBeVisible();
+  const sent = await page.evaluate(()=>(window as any).calls.find((c:any)=>c.cmd==='director_propose').args);
+  expect(sent.scope).toEqual({kind:'bin',bin:''});
+});
+
+test('job tray cancellation reports real active crew request and terminal stop', async ({page})=>{
+  await native(page);
+  await page.getByRole('link',{name:'AI Director'}).click();
+  await page.getByLabel(/Three passes/).check();
+  await page.getByLabel('Editing goal').fill('Maintain continuity');
+  await page.evaluate(()=>{(window as any).holdAt=2;});
+  await page.getByLabel(/I approve sending/).check();
+  await button(page,'Run three passes').click();
+  await expect(page.getByTestId('crew-Sound & color')).toContainText('Working');
+  const snapshot = await page.evaluate(async()=>{
+    const {useJobs} = await import('/src/jobRegistry.ts');
+    const job = Object.values(useJobs.getState().records).find((r:any)=>r.label==='AI Director crew') as any;
+    return {id:job.id,projectId:job.projectId,status:job.status,detail:job.detail,hasCancel:!!job.cancel,progress:job.progress};
+  });
+  expect(snapshot.projectId).toBe(project.id);
+  expect(snapshot.status).toBe('running');
+  expect(snapshot.detail).toContain('Sound & color');
+  expect(snapshot.hasCancel).toBe(true);
+  expect(snapshot.progress).toBeUndefined();
+  await page.evaluate(async id=>{
+    const {useJobs}=await import('/src/jobRegistry.ts');
+    useJobs.getState().records[id].cancel?.();
+  },snapshot.id);
+  await page.evaluate(()=>(window as any).releasePass());
+  await expect(page.getByTestId('crew-Continuity editor')).toContainText('Blocked');
+  const final = await page.evaluate(async id=>{
+    const {useJobs}=await import('/src/jobRegistry.ts');
+    const job=useJobs.getState().records[id];
+    return {status:job.status,hasCancel:!!job.cancel,detail:job.detail};
+  },snapshot.id);
+  expect(final.status).toBe('cancelled');
+  expect(final.hasCancel).toBe(false);
+  expect(final.detail).toContain('Stopped after validating');
+});

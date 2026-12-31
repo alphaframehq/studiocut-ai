@@ -65,3 +65,35 @@ test('saved face crop stops applying after split and returns on undo', async ({ 
   await page.getByRole('button', { name: 'Undo', exact: true }).click();
   await expect(footer).toBeVisible();
 });
+
+test('native close is revision-bound; refusal leaves the current session open', async ({ page }) => {
+  await page.addInitScript((project) => {
+    const w = window as any;
+    w.isTauri = true;
+    w.closes = [];
+    w.__TAURI_INTERNALS__ = {
+      convertFileSrc: () => '',
+      invoke: async (cmd: string, args: any) => {
+        if (cmd === 'open_project') return { project, path: '/fixture/portable.studiocut' };
+        if (cmd === 'check_recovery') return null;
+        if (cmd === 'close_project') {
+          w.closes.push(args);
+          if (w.closes.length === 1) throw new Error('Project changed; review the current edit before closing');
+          return null;
+        }
+        if (cmd === 'media_missing') return [];
+        return null;
+      },
+    };
+  }, legacy);
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Open project', exact: true }).click();
+  await expect(page.locator('.studio')).toBeVisible();
+  await page.getByRole('button', { name: 'Close project session' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: 'Project changed; review' })).toBeVisible();
+  await expect(page.locator('.studio')).toBeVisible();
+  expect(await page.evaluate(() => (window as any).closes[0])).toEqual({ projectId, revision: 1 });
+  await page.getByRole('button', { name: 'Close project session' }).click();
+  await expect(page).toHaveURL(/#\/projects$/);
+  await expect(page.getByRole('button', { name: 'Close project session' })).toHaveCount(0);
+});

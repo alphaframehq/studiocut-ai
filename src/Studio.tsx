@@ -30,6 +30,7 @@ import { ScopesPanel } from './ScopesPanel';
 import { AudioMixer } from './AudioMixer';
 import { ProxyToggle } from './ProxyToggle';
 import { SetupCheck } from './SetupCheck';
+import { SourceMonitor } from './SourceMonitor';
 import { studioHref, type Stage, type Panel, type StudioRoute } from './routes';
 import { timelineEnd } from './timeline';
 
@@ -172,6 +173,8 @@ export function Projects({
 
 function WorkflowPanel({ stage, projectId, openExport }: { stage: 'edit' | 'review' | 'deliver'; projectId: string; openExport: () => void }) {
   const { project, selected, saved } = useProject();
+  const [sourceOpen,setSourceOpen]=useState(false);
+  const sourceAsset=project?.assets.find(a=>a.id===project.tracks.flatMap(t=>t.clips).find(c=>c.id===selected)?.assetId);
   if (!project) return null;
   const count = project.tracks.reduce((n, track) => n + track.clips.length, 0);
   const duration = timelineEnd(project.tracks) / project.settings.fps;
@@ -180,6 +183,8 @@ function WorkflowPanel({ stage, projectId, openExport }: { stage: 'edit' | 'revi
     <p>{project.assets.length} sources · {count} clips · {duration.toFixed(2)} seconds</p>
     {stage === 'edit' ? <>
       <p>{selected ? 'A clip is selected. Trim, split, move or finish it using the timeline.' : 'Select a clip in the timeline to edit. Add footage from Media or draft an assembly with the Director.'}</p>
+      {sourceAsset&&<button className="button primary" onClick={()=>setSourceOpen(true)}>Open selected clip source</button>}
+      {sourceOpen&&sourceAsset&&<SourceMonitor asset={sourceAsset} close={()=>setSourceOpen(false)}/>}
       <a className="button secondary" href={studioHref(projectId, 'media')}>Source media</a>
       <a className="button secondary" href={studioHref(projectId, 'director')}>AI Director</a>
       <a className="button secondary" href={studioHref(projectId, 'finish')}>Inspector</a>

@@ -37,6 +37,8 @@ import {
   type Memory,
 } from './studioAgent';
 import './director.css';
+import { publishJob, type JobStatus } from './jobRegistry';
+import { outboundCatalog, scopedProject, wholeProject, scopeLabel, type ContextScope } from './directorScope';
 
 import {
   capabilities, modelSupportsVision, readRoutes, writeRoutes, resolveCrew, roleNames,
@@ -118,6 +120,16 @@ export function DirectorPanel() {
   const [memory, setMemory] = useState(() => readMemory(project?.id ?? ''));
   const [persisted, setPersisted] = useState(true);
   const [includeContext, setIncludeContext] = useState(false);
+  const [scope, setScope] = useState<ContextScope>(wholeProject);
+  const [scopeRevision, setScopeRevision] = useState(project?.revision ?? 0);
+  const scopeKey = JSON.stringify(scope);
+  function chooseScope(next: ContextScope) {
+    setScope(next);
+    setScopeRevision(project?.revision ?? 0);
+    setContext(null);
+    setConsent(false);
+    setContinuing(null);
+  }
   const [crew, setCrew] = useState(false);
   const [routes, setRoutes] = useState<RoleRoutes>(() => readRoutes(project?.id ?? ''));
   const [monitor, setMonitor] = useState<MonitorRow[] | null>(null);
@@ -129,6 +141,7 @@ export function DirectorPanel() {
   const [log, setLog] = useState<string[]>([]);
   const [drafts, setDrafts] = useState<{ label: string; result: Proposal }[]>([]);
   const stop = useRef(false);
+  const stopRun = useRef<(() => void) | null>(null);
   const review = useRef<HTMLElement>(null);
   const modelRequest = useRef(0);
   useEffect(
@@ -160,6 +173,7 @@ export function DirectorPanel() {
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
   const [proposal, setProposal] = useState<Proposal | null>(null);
+  const [proposalScopeKey, setProposalScopeKey] = useState(JSON.stringify(wholeProject));
   const [proposalId, setProposalId] = useState<string | null>(null);
   const [continuing, setContinuing] = useState<Continuing | null>(null);
   const [checked, setChecked] = useState<boolean[]>([]);
@@ -201,6 +215,8 @@ export function DirectorPanel() {
   useEffect(() => {
     setConsent(false);
     setMemory(readMemory(project?.id ?? ''));
+    setScope(wholeProject);
+    setScopeRevision(project?.revision ?? 0);
     setRoutes(readRoutes(project?.id ?? ''));
     setMonitor(null);
     setCheckpoint(project ? readCheckpoint(project) : null);
@@ -372,6 +388,7 @@ export function DirectorPanel() {
         projectId: project.id,
         revision: project.revision,
         config: visionConfig,
+        scope,
         vision: {
           enabled: true,
           referenceClips: pinsOnly ? memory.references : null,
@@ -409,6 +426,8 @@ export function DirectorPanel() {
     visionConfig.model,
     visionConfig.endpoint,
     visionConfig.maxTokens,
+    scopeKey,
+    scopeRevision,
     visionScenes,
     pinsOnly,
     memory.references,
@@ -418,6 +437,8 @@ export function DirectorPanel() {
   }, [
     config.model,
     config.maxTokens,
+    scopeKey,
+    scopeRevision,
     goal,
     style,
     mode,
@@ -439,10 +460,26 @@ export function DirectorPanel() {
     setContext(null);
   }, [project?.revision]);
   if (!project) return null;
-  const contextData = projectBrief(project, memory, evidence);
+  let scoped: typeof project | null = null;
+  let catalog: ReturnType<typeof outboundCatalog> | null = null;
+  let scopeError = '';
+  try {
+    if (scope.kind !== 'project' && scopeRevision !== project.revision)
+      throw new Error('Scope belongs to an earlier revision. Refresh the scope before sending.');
+    scoped = scopedProject(project, scope);
+    catalog = outboundCatalog(project, scope);
+  } catch (err) { scopeError = String(err); }
+  const contextData = scoped ? projectBrief(scoped, memory, evidence) :
+    { notes: '', references: [], preferences: [], scan: undefined };
+  const briefText = mode === 'wizard' ? `${goal}\nStyle: ${style}.\n${instruction}` : instruction;
+  const priorForPreview = scope.kind === 'project' && proposalScopeKey === scopeKey
+    ? (continuing?.edl ?? proposal?.edl ?? null) : null;
+  const learnedForPreview = sharePreferences ? buildLearnedPreferences() : '';
+  const titleBrief = `Suggest 5 video titles and 3 opening hooks for this project. Base them only on the asset names and transcript in the context.${goal ? ` Topic: ${goal}.` : ''}${instruction ? ` Note: ${instruction}` : ''}`;
   const currentClip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === selected);
   const showReview = (result: Proposal) => {
     setProposal(result);
+    setProposalScopeKey(scopeKey);
     setProposalId(result.id ?? result.trace?.requestId ?? crypto.randomUUID());
     setChecked(result.edl.operations.map(() => true));
     setRoughCutApplied(false);
@@ -452,7 +489,8 @@ export function DirectorPanel() {
   };
   const localDraft = () =>
     task(async () => {
-      const edl = assemble(project);
+      if (scopeError) throw new Error(scopeError);
+      const edl = assemble(project, scope);
       setDrafts([]);
       setLog([]);
       setContinuing(null);
@@ -461,6 +499,7 @@ export function DirectorPanel() {
     });
   const tighten = () =>
     task(async () => {
+      if (scope.kind !== 'project') throw new Error('Pause removal ripples all tracks. Choose whole project explicitly to review this action.');
       if (!evidence?.pauses?.length || evidence.revision !== project.revision)
         throw new Error('Analyse this revision first.');
       // Work backwards so each earlier cut retains its original coordinates.
@@ -630,14 +669,15 @@ export function DirectorPanel() {
 
   const request = () =>
     task(async () => {
-      const text = mode === 'wizard' ? `${goal}\nStyle: ${style}.\n${instruction}` : instruction;
+      if (scopeError) throw new Error(scopeError);
+      const text = briefText;
       // The conversation context: an explicit Continue, or — for a follow-up
       // with a non-empty instruction — the latest proposal.
       const prior: Continuing | null =
         continuing ??
         (proposal && proposalId ? { id: proposalId, edl: proposal.edl, summary: proposal.edl.summary } : null);
       const effectiveContinuing =
-        instruction.trim() && prior && prior.edl.baseRevision === project.revision ? prior : null;
+        scope.kind === 'project' && proposalScopeKey === scopeKey && instruction.trim() && prior && prior.edl.baseRevision === project.revision ? prior : null;
       if (pendingModifiedOp) {
         recordDirectorFeedback([{ opType: pendingModifiedOp, outcome: 'modified' }]);
         setPendingModifiedOp(null);
@@ -665,6 +705,19 @@ export function DirectorPanel() {
       let previous = effectiveContinuing;
       let result: Proposal | null = null;
       let active = -1;
+      const jobId = 'director:' + crypto.randomUUID();
+      const jobLabel = crew ? 'AI Director crew' : 'AI Director draft';
+      const report = (status: JobStatus, detail: string, cancellable = false) => {
+        publishJob({ id:jobId, projectId:project.id, label:jobLabel, status, detail,
+          ...(cancellable ? {cancel: requestStop} : {}) });
+      };
+      const requestStop = () => {
+        stop.current = true;
+        setPhase('Stopping after this request');
+        report('running', 'Stop requested. Current provider request may finish; no later passes will start.');
+      };
+      stopRun.current = requestStop;
+      report('queued', scopeLabel(scope) + ' · revision ' + project.revision, true);
       try {
       for (let i = 0; i < workflow.length; i++) {
         const [label, role] = workflow[i];
@@ -682,10 +735,13 @@ export function DirectorPanel() {
         active = i;
         setMonitor(rows => rows && transitionMonitor(rows, i, 'Working', 'Waiting for configured model; no edits applied.'));
         setPhase(label);
+        report('running', label + ' · ' + passConfig.provider + ' / ' + passConfig.model +
+          ' · requesting and validating pass ' + (i + 1) + ' of ' + workflow.length, true);
         const next: Proposal = await invoke('director_propose', {
           projectId: project.id,
           revision: project.revision,
           config: passConfig,
+          scope,
           instruction: brief,
           consent,
           mode: 'edit',
@@ -694,14 +750,19 @@ export function DirectorPanel() {
           learnedPreferences: learned || null,
           vision: {
             enabled: visionWillSend && result === null && modelSupportsVision(passConfig.provider, passConfig.model),
-            referenceClips: pinsOnly && result === null ? memory.references : null,
-            clipId: visionScenes?.clipId ?? null,
-            scenes: visionScenes?.scenes ?? [],
+            referenceClips: pinsOnly && result === null ? contextData.references.map(r => r.clipId) : null,
+            clipId: scoped?.tracks.some(t => t.clips.some(c => c.id === visionScenes?.clipId)) ? visionScenes?.clipId : null,
+            scenes: scoped?.tracks.some(t => t.clips.some(c => c.id === visionScenes?.clipId)) ? visionScenes?.scenes ?? [] : [],
           },
         });
         if (useProject.getState().project !== project)
           throw new Error('Timeline changed. No edits applied.');
         compileEdl(project, next.edl);
+        if (scope.kind !== 'project') {
+          if (!scoped || next.edl.operations.some(op=>op.type === 'ripple'))
+            throw new Error('Scoped draft would ripple the full timeline.');
+          compileEdl(scoped, next.edl);
+        }
         if (!next.edl.operations.length)
           throw new Error(label + ' returned no valid edits. Review the previous pass or revise the brief.');
         result = next;
@@ -729,9 +790,16 @@ export function DirectorPanel() {
           active < 0 ? rows : transitionMonitor(rows, active, failureState(reason), reason),
           stop.current ? 'Stopped before request; no provider call made.' : 'Not started because an earlier pass did not finish.'
         ));
+        report(stop.current ? 'cancelled' : 'failed', reason);
+        stopRun.current = null;
         throw e;
       }
-      if (!result) return;
+      stopRun.current = null;
+      if (!result) {
+        report('failed', 'No reviewable draft returned.');
+        return;
+      }
+      report('succeeded', 'Validated draft · ' + result.edl.operations.length + ' edits waiting for review; nothing applied.');
       showReview(result);
       setContinuing(null);
       setMessages((m) => [...m.slice(-15), { role: 'Director', text: result.edl.summary }]);
@@ -740,14 +808,20 @@ export function DirectorPanel() {
     });
   const requestTitles = () =>
     task(async () => {
-      const text = `Suggest 5 video titles and 3 opening hooks for this project. Base them only on the asset names and transcript in the context.${goal ? ` Topic: ${goal}.` : ''}${instruction ? ` Note: ${instruction}` : ''}`;
+      if (scopeError) throw new Error(scopeError);
+      const text = titleBrief;
       setTitles(null);
       setConsent(false);
       const learned = sharePreferences ? buildLearnedPreferences() : '';
-      const result = await invoke<Proposal>('director_propose', {
+      const titleJob = {id:'director:' + crypto.randomUUID(), projectId:project.id, label:'Director titles & hooks'};
+      publishJob({...titleJob,status:'running',detail:config.provider + ' / ' + config.model + ' · requesting text'});
+      let result: Proposal;
+      try {
+        result = await invoke<Proposal>('director_propose', {
         projectId: project.id,
         revision: project.revision,
         config,
+        scope,
         instruction: text,
         consent,
         mode: 'titles',
@@ -756,7 +830,14 @@ export function DirectorPanel() {
         learnedPreferences: learned || null,
         vision: { enabled: false, clipId: null, scenes: [] },
       });
-      if (!result.text) throw new Error('Provider returned no titles.');
+        if (!result.text) throw new Error('Provider returned no titles.');
+        if (useProject.getState().project !== project)
+          throw new Error('Timeline changed during the title request; no edits applied.');
+      } catch (e) {
+        publishJob({...titleJob,status:'failed',detail:String(e)});
+        throw e;
+      }
+      publishJob({...titleJob,status:'succeeded',detail:'Title suggestions ready; no timeline changes.'});
       setTitles(result.text);
       setMessages((m) => [
         ...m.slice(-15),
@@ -901,6 +982,47 @@ export function DirectorPanel() {
                 {evidence.unavailable.length > 0 && 'Unavailable — ' + evidence.unavailable.join(', ')}
               </p>
             )}
+            <fieldset className="director-notice">
+              <legend>Editing scope</legend>
+              <label>Context and assembly scope
+                <select value={scope.kind} disabled={working} onChange={e => {
+                  const kind = e.target.value;
+                  if (kind === 'clip') chooseScope({kind:'clip', clipId:selected ?? ''});
+                  else if (kind === 'bin') chooseScope({kind:'bin', bin:project.assets[0]?.bin ?? ''});
+                  else if (kind === 'scene') chooseScope({kind:'scene', startFrame:currentClip?.start ?? 0,
+                    endFrame:currentClip ? currentClip.start + currentClip.duration : 0});
+                  else chooseScope(wholeProject);
+                }}>
+                  <option value="project">Whole project (bounded)</option>
+                  <option value="clip">Selected timeline clip + linked half</option>
+                  <option value="bin">Media bin</option>
+                  <option value="scene">Scene frame range</option>
+                </select>
+              </label>
+              {scope.kind === 'clip' && <>
+                <p>Scoped clip: {project.tracks.flatMap(t=>t.clips).find(c=>c.id===scope.clipId)?.id || 'No clip selected'}</p>
+                <button className="button secondary" disabled={!selected || working}
+                  onClick={()=>chooseScope({kind:'clip',clipId:selected!})}>Use current selected clip</button>
+              </>}
+              {scope.kind === 'bin' && <label>Scope bin
+                <select value={scope.bin} disabled={working} onChange={e=>chooseScope({kind:'bin',bin:e.target.value})}>
+                  {[...new Set(project.assets.map(a=>a.bin))].sort().map(bin=><option key={bin} value={bin}>{bin || 'Unsorted'}</option>)}
+                </select>
+              </label>}
+              {scope.kind === 'scene' && <>
+                <label>Scene start frame<input type="number" min={0} value={scope.startFrame} disabled={working}
+                  onChange={e=>chooseScope({...scope,startFrame:Number(e.target.value)})}/></label>
+                <label>Scene end frame (exclusive)<input type="number" min={1} value={scope.endFrame} disabled={working}
+                  onChange={e=>chooseScope({...scope,endFrame:Number(e.target.value)})}/></label>
+                <p>Includes complete clips inside the range only, including linked halves. Split at scene boundaries to include crossing clips.</p>
+              </>}
+              {scope.kind !== 'project' && scopeRevision !== project.revision &&
+                <button className="button secondary" disabled={working} onClick={()=>chooseScope(scope)}>Refresh scope to current revision</button>}
+              {scopeError ? <p role="alert">{scopeError}</p> : <p>{scopeLabel(scope)} · {catalog?.data.assets.length ?? 0} assets ·
+                {' '}{catalog?.data.tracks.reduce((count,t)=>count+t.clips.length,0) ?? 0} clips · revision {project.revision}.</p>}
+              <p>Scoped assembly adds source segments as new tracks at the end of the complete timeline, never modifying other scenes.
+                Prior drafts from other scopes are not reused.</p>
+            </fieldset>
             <details>
               <summary>Project memory · {memory.references.length} references</summary>
               <p>
@@ -1044,10 +1166,7 @@ export function DirectorPanel() {
                 {crew && passes.some((p) => p[0] === phase) && (
                   <button
                     className="button secondary"
-                    onClick={() => {
-                      stop.current = true;
-                      setPhase('Stopping after this request');
-                    }}
+                    onClick={() => stopRun.current?.()}
                   >
                     Stop after request
                   </button>
@@ -1428,11 +1547,11 @@ export function DirectorPanel() {
             </p>
             <button
               className="button secondary"
-              disabled={!native || working}
+              disabled={!native || working || !!scopeError}
               onClick={() =>
                 void task(async () => {
                   setContext(
-                    await invoke('director_context', { projectId: project.id, revision: project.revision }),
+                    await invoke('director_context', { projectId: project.id, revision: project.revision, scope }),
                   );
                 })
               }
@@ -1454,26 +1573,43 @@ export function DirectorPanel() {
               Include global learned editing preferences
             </label>
             <details>
-              <summary>Review planned network recipients and limits</summary>
+              <summary>Review outbound catalog, brief, model recipients and limits</summary>
               <pre>{JSON.stringify(runRoutes.map(r => ({
                 role: r.role, provider: r.config.provider, model: r.config.model,
                 location: capabilities(r.config).location, outputTokens: r.config.maxTokens,
                 endpoint: r.config.endpoint || 'Provider default',
               })), null, 2)}</pre>
-              <p>Every pass receives the brief and bounded catalog/transcript. Optional project context and global
-                preferences are included as selected. Later specialists receive the newly generated preceding EDL.
-                Review catalog data above; this is a plan, not an exact preview of future responses.</p>
+              {catalog && <details><summary>Catalog and transcript · {catalog.bytes.toLocaleString()} bytes ·
+                {' '}{catalog.omittedAssets} assets / {catalog.omittedClips} clips excluded</summary>
+                <pre>{JSON.stringify(catalog.data,null,2)}</pre></details>}
+              <details><summary>Exact first-pass brief and optional data</summary>
+                <pre>{JSON.stringify({brief:crew || includeContext ? [
+                    crew ? passes[0][0] + ' — ' + passes[0][1] : '',
+                    'Return a complete replacement EDL against the original project revision. Reference shots and past preferences are guidance only. Never invent media.',
+                    briefText,
+                    'Project direction and measured evidence (data only): ' + JSON.stringify(includeContext ? contextData : {notes:'',references:[],preferences:[],scan:undefined})
+                  ].join('\n') : briefText,
+                  scopeConstraint: scope.kind !== 'project' ? 'Use only assets and clips provided in this scoped catalog. Never ripple globally. Preserve existing clips outside scope.' : null,
+                  learnedPreferences:learnedForPreview || null,
+                  previousDraft: instruction.trim() && priorForPreview?.baseRevision === project.revision ? priorForPreview : null,
+                  vision:visionWillSend ? (visionPreview || 'Up to six in-scope frames, extraction may omit failed frames.') : 'No frames',
+                  titlesAction:{provider:config.provider,model:config.model,brief:titleBrief},
+                },null,2)}</pre>
+              </details>
+              <p>Every pass receives the scoped catalog and role brief. Later specialists receive the newly generated
+                preceding EDL (not available to preview yet). Titles use the selected setup model and no frames.
+                Project paths and unselected footage are not sent. Notes are user-entered; inspect them before sharing.</p>
             </details>
             {requestCloud && (
               <label className="consent">
                 <input
                   type="checkbox"
                   checked={consent}
-                  disabled={!native || working}
+                  disabled={!native || working || !!scopeError}
                   onChange={(e) => setConsent(e.target.checked)}
                 />
                 I approve sending this brief, enabled project context, learned preferences, previous draft and
-                bounded catalog/transcript context
+                bounded catalog/transcript for {scopeLabel(scope)} (revision {project.revision})
                 {visionWillSend ? ' and up to 6 video frames from the footage' : ''} to{' '}
                 {Array.from(new Set([...runRoutes.map(r => r.config.provider), config.provider])).map(id => providers.find(p => p[0] === id)?.[1]).join(', ')}.
               </label>
@@ -1484,6 +1620,7 @@ export function DirectorPanel() {
                 !native ||
                 working ||
                 busy ||
+                !!scopeError ||
                 !config.model ||
                 (runCloud && !consent) ||
                 !(instruction.trim() || goal.trim())
@@ -1498,7 +1635,7 @@ export function DirectorPanel() {
             </button>
             <button
               className="button secondary"
-              disabled={!native || working || busy || !config.model || (cloud && !consent)}
+              disabled={!native || working || busy || !!scopeError || !config.model || (cloud && !consent)}
               onClick={() => void requestTitles()}
             >
               {working ? 'Working…' : 'Suggest titles & hooks'}

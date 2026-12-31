@@ -3,6 +3,7 @@ import { compileEdl, type Edl, type Operation } from './edl';
 import type { Project } from './project';
 import type { Cut, Scene } from './analysis';
 import { newId, timelineEnd } from './timeline';
+import { scopedProject, wholeProject, type ContextScope } from './directorScope';
 
 type Decision = { revision: number; accepted: string[]; declined: string[] };
 export type Memory = { notes: string; references: string[]; decisions: Decision[] };
@@ -108,7 +109,7 @@ export function projectBrief(project: Project, memory: Memory, evidence: Evidenc
     .filter(([, v]) => Math.abs(v) >= 2)
     .map(([type, v]) => [type, v > 0 ? 'prefer' : 'avoid']);
   const scan =
-    evidence?.revision === project.revision
+    evidence?.revision === project.revision && clips.some(c => c.id === evidence.clipId)
       ? {
           clipId: evidence.clipId,
           scenesSeconds: evidence.scenes?.slice(0, 12),
@@ -121,21 +122,26 @@ export function projectBrief(project: Project, memory: Memory, evidence: Evidenc
 
 // Deterministic assembly is available without a language model. The resulting
 // EDL uses exactly the same validation, review and undo path as a cloud draft.
-export function assemble(project: Project): Edl {
-  const assets = project.assets.filter((a) => a.kind !== 'audio');
-  if (!assets.length) throw new Error('Import video or still images first.');
+export function assemble(project: Project, scope: ContextScope = wholeProject): Edl {
+  const scoped = scopedProject(project, scope);
+  const candidates = scope.kind === 'clip' || scope.kind === 'scene'
+    ? scoped.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips).sort((a,b)=>a.start-b.start)
+        .map(c => ({asset:scoped.assets.find(a=>a.id===c.assetId)!, sourceIn:c.sourceIn,
+          duration:Math.floor(c.duration * (c.effects?.finishing?.speed ?? 1))}))
+    : scoped.assets.filter(a=>a.kind !== 'audio').map(asset=>({
+        asset, sourceIn:0, duration:Math.floor((asset.duration ?? 5) * project.settings.fps)}));
+  if (!candidates.length) throw new Error('No visual media in this scope. Choose a bin or visual clip.');
   const operations: Operation[] = [];
   const video = newId(),
     audio = newId();
-  const withSound = assets.some((a) => a.audioStream !== null);
+  const withSound = candidates.some(({asset}) => asset.audioStream !== null);
   operations.push({ type: 'addTrack', trackId: video, name: 'Assembly', kind: 'video' });
   if (withSound) operations.push({ type: 'addTrack', trackId: audio, name: 'Production sound', kind: 'audio' });
   let start = timelineEnd(project.tracks);
-  for (const asset of assets) {
-    const duration = Math.floor((asset.duration ?? 5) * project.settings.fps);
+  for (const {asset, sourceIn, duration} of candidates) {
     if (!duration) throw new Error('One of the assets is shorter than one frame.');
     const linkId = asset.audioStream !== null ? newId() : null;
-    const cut = { assetId: asset.id, start, duration, sourceIn: 0, linkId };
+    const cut = { assetId: asset.id, start, duration, sourceIn, linkId };
     operations.push({ type: 'insert', trackId: video, clip: { ...cut, id: newId() } });
     if (linkId) operations.push({ type: 'insert', trackId: audio, clip: { ...cut, id: newId() } });
     start += duration;
@@ -146,7 +152,7 @@ export function assemble(project: Project): Edl {
     version: 1,
     projectId: project.id,
     baseRevision: project.revision,
-    summary: 'Append ' + assets.length + ' visual assets in library order with linked production sound.',
+    summary: 'Append ' + candidates.length + ' scoped visual segments with linked production sound.',
     operations,
   };
   compileEdl(project, draft);

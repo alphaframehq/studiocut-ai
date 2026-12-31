@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useProject } from './store';
 import { getEncoderPreference, getExportUseProxy, getStyleDna, setExportUseProxy } from './preferences';
@@ -6,18 +6,7 @@ import { mixerGainsForProject } from './AudioMixer';
 import { activeFaceTracks } from './project';
 import { renderPreflight } from './renderPreflight';
 import './finishing.css';
-type Job = {
-  version: 1;
-  id: string;
-  sequence: number;
-  timestamp: number;
-  state: string;
-  progress: number;
-  encoder: string | null;
-  disclosure: string;
-  output: string;
-  error: string | null;
-};
+import { useNativeExportJob, registerNativeExport, cancelNativeExport, type NativeExportJob as Job } from './nativeExportObserver';
 const active = (job: Job | null) => !!job && ['probing', 'rendering', 'validating'].includes(job.state);
 // Mirror of the Rust width() rule in filtergraph.rs (even-rounded 9:16).
 const exportWidth = (aspect: string, height: number) =>
@@ -37,10 +26,8 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
   const { project, busy, recovery } = useProject();
   const faceTracks = project ? activeFaceTracks(project) : {};
   const dialog = useRef<HTMLDialogElement>(null);
-  const progressCursor = useRef<Job | null>(null);
-  const [open, setOpen] = useState(false),
-    [pending, setPending] = useState(false),
-    [job, setJob] = useState<Job | null>(null),
+  const {job, projectId:jobProject, connectionError, cancellationRequested} = useNativeExportJob();
+  const [pending, setPending] = useState(false),
     [error, setError] = useState('');
   const [container, setContainer] = useState('mp4'),
     [height, setHeight] = useState(1080),
@@ -74,7 +61,6 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
     return tracks;
   })();
   const faceTrackCount = Object.keys(exportFaceTracks).length;
-  const [connectionError, setConnectionError] = useState('');
   const preflight = project ? renderPreflight(project, fps) : null;
   const hasClips = !!preflight?.activeMediaClips;
   function matchCanvas() {
@@ -99,48 +85,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
       setPending(false);
     }
   }
-  useEffect(() => {
-    if (!open || !isTauri()) return;
-    let stopped = false,
-      timer: ReturnType<typeof setTimeout>,
-      failures = 0;
-    let last = progressCursor.current;
-    const poll = async () => {
-      try {
-        const batch = await invoke<{ version: number; messageType: string; reset: boolean; events: Job[] } | null>(
-          'export_progress',
-          { id: last?.id ?? null, after: last?.sequence ?? null },
-        );
-        if (batch && (batch.version !== 1 || batch.messageType !== 'export.progress'))
-          throw new Error('Unsupported export progress protocol.');
-        if (!stopped && batch) {
-          for (const next of batch.events) {
-            if (next.version !== 1) throw new Error('Unsupported export progress protocol.');
-            if (!last || batch.reset || (next.id === last.id && next.sequence > last.sequence)) {
-              setJob(next);
-              last = next;
-              progressCursor.current = next;
-            }
-          }
-          setConnectionError('');
-        }
-        failures = 0;
-      } catch (e) {
-        if (!stopped) setConnectionError(`Progress disconnected; retrying: ${String(e)}`);
-        failures++;
-      }
-      if (!stopped) timer = setTimeout(poll, Math.min(10000, 250 * 2 ** Math.min(failures, 6)));
-    };
-    void poll();
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
-  }, [open]);
-  const close = () => {
-    dialog.current?.close();
-    setOpen(false);
-  };
+  const close = () => { dialog.current?.close(); };
   return (
     <>
       {!hidden && (
@@ -148,7 +93,6 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
           className="button primary"
           disabled={!project || busy || !!recovery}
           onClick={() => {
-            setOpen(true);
             setError('');
             setEncoder(getEncoderPreference());
             setUseProxy(getExportUseProxy());
@@ -163,8 +107,6 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
       <dialog
         ref={dialog}
         className="export-dialog"
-        onCancel={() => setOpen(false)}
-        onClose={() => setOpen(false)}
         aria-labelledby="export-title"
       >
         <header>
@@ -207,7 +149,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
             setPending(true);
             setError('');
             try {
-              setJob(
+              registerNativeExport(
                 await invoke<Job>('export_start', {
                   projectId: project.id,
                   revision: project.revision,
@@ -226,7 +168,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
                     ),
                     faceTracks: exportFaceTracks,
                   },
-                }),
+                }), project.id,
               );
             } catch (e) {
               setError(String(e));
@@ -413,19 +355,20 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
             </strong>
             <progress aria-label="Export progress" max={1} value={job.progress} />
             <p>{job.disclosure}</p>
-            <small>{job.output}</small>
+            <small>{job.output} · {jobProject === null ? 'Project not reported' : jobProject === project?.id ? 'Current project' : 'Another project'}</small>
             {job.error && <p role="alert">{job.error}</p>}
             {active(job) && (
               <button
+                disabled={cancellationRequested === job.id}
                 onClick={async () => {
                   try {
-                    await invoke('export_cancel', { id: job.id });
+                    await cancelNativeExport(job.id);
                   } catch (e) {
                     setError(String(e));
                   }
                 }}
               >
-                Cancel export
+                {cancellationRequested === job.id ? 'Cancellation requested' : 'Cancel export'}
               </button>
             )}
           </section>
@@ -436,7 +379,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
             {error}
           </p>
         )}
-        <footer>Closing this window leaves the desktop export running. Reopen it to resume progress.</footer>
+        <footer>Closing this window leaves the desktop export running. Monitor progress in Jobs or reopen this dialog.</footer>
       </dialog>
     </>
   );

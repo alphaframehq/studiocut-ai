@@ -844,3 +844,146 @@ fn gemini_3_5_flash_lite_is_the_recommended_gemini_default() {
             .recommended
     );
 }
+
+#[test]
+fn late_scene_scope_never_sends_unrelated_asset_transcript_or_vision() {
+    use director::ContextScope;
+    use studiocut_ai::timeline::{Caption, CaptionWord};
+    let (_temp, mut p) = fixture();
+    p.assets[0].name = "Private early footage".into();
+    p.assets[0].bin = "early".into();
+    let mut late_asset = p.assets[0].clone();
+    late_asset.id = Uuid::new_v4();
+    late_asset.name = "Late scene".into();
+    late_asset.bin = "late".into();
+    p.assets.push(late_asset.clone());
+    p.tracks.truncate(1);
+    p.tracks[0].clips = (0..205)
+        .map(|i| Clip {
+            id: Uuid::new_v4(),
+            asset_id: if i == 204 {
+                late_asset.id
+            } else {
+                p.assets[0].id
+            },
+            link_id: None,
+            start: i * 4,
+            source_in: 10,
+            duration: 4,
+            caption: None,
+            effects: None,
+        })
+        .collect();
+    let early = p.tracks[0].clips[0].id;
+    let late = p.tracks[0].clips[204].id;
+    p.tracks.push(Track {
+        id: Uuid::new_v4(),
+        name: "Captions".into(),
+        kind: "caption".into(),
+        muted: false,
+        solo: false,
+        locked: false,
+        clips: vec![Clip {
+            id: Uuid::new_v4(),
+            asset_id: late_asset.id,
+            link_id: None,
+            start: 816,
+            source_in: 10,
+            duration: 4,
+            effects: None,
+            caption: Some(Caption {
+                preset: "minimal".into(),
+                timing: "word".into(),
+                words: vec![
+                    CaptionWord {
+                        text: "private earlier words".into(),
+                        start: 0,
+                        end: 2,
+                    },
+                    CaptionWord {
+                        text: "late dialogue".into(),
+                        start: 10,
+                        end: 12,
+                    },
+                ],
+            }),
+        }],
+    });
+    p.validate().unwrap();
+    assert!(!director::context(&p)
+        .data
+        .to_string()
+        .contains(&late.to_string()));
+    let scene = ContextScope::Scene {
+        start_frame: 816,
+        end_frame: 820,
+    };
+    let ctx = director::context_scoped(&p, &scene).unwrap();
+    let payload = ctx.data.to_string();
+    assert!(payload.contains(&late.to_string()));
+    assert!(payload.contains("Late scene") && payload.contains("late dialogue"));
+    assert!(
+        !payload.contains("Private early footage") && !payload.contains("private earlier words")
+    );
+    assert_eq!(ctx.omitted_assets, 1);
+    assert_eq!(ctx.omitted_clips, 204);
+    let clip_scope = ContextScope::Clip { clip_id: late };
+    assert!(director::context_scoped(&p, &clip_scope)
+        .unwrap()
+        .data
+        .to_string()
+        .contains(&late.to_string()));
+    assert!(director::context_scoped(
+        &p,
+        &ContextScope::Clip {
+            clip_id: Uuid::new_v4()
+        }
+    )
+    .is_err());
+    assert!(director::context_scoped(
+        &p,
+        &ContextScope::Bin {
+            bin: "missing".into()
+        }
+    )
+    .is_err());
+    assert!(director::context_scoped(
+        &p,
+        &ContextScope::Bin {
+            bin: "early".into()
+        }
+    )
+    .is_err());
+    let config = Config {
+        provider: Provider::Openai,
+        model: "gpt-6.3-astra".into(),
+        endpoint: "".into(),
+        max_tokens: 1024,
+    };
+    let vision = VisionRequest {
+        enabled: true,
+        reference_clips: Some(vec![early]),
+        ..Default::default()
+    };
+    assert!(
+        director::vision_preview_scoped(&p, &config, &vision, &scene)
+            .unwrap()
+            .frames
+            .is_empty()
+    );
+    let vision = VisionRequest {
+        enabled: true,
+        ..Default::default()
+    };
+    let frames = director::vision_preview_scoped(&p, &config, &vision, &scene)
+        .unwrap()
+        .frames;
+    assert!(!frames.is_empty() && frames.iter().all(|f| f.clip_id == late));
+    let scoped = director::scoped_project(&p, &scene).unwrap();
+    let unrelated = edl(&p, json!([{"type":"delete","clipId":early}]));
+    assert!(director::validate_scoped_edl(&p, &scoped, &unrelated).is_err());
+    let ripple = edl(&p, json!([{"type":"ripple","start":816,"end":820}]));
+    assert!(director::validate_scoped_edl(&p, &scoped, &ripple).is_err());
+    let allowed = edl(&p, json!([{"type":"delete","clipId":late}]));
+    director::validate_scoped_edl(&p, &scoped, &allowed).unwrap();
+}

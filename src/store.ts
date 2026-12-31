@@ -41,6 +41,7 @@ type State = {
     projectId: string,
     revision: number,
   ) => Promise<void>;
+  closeProject: () => Promise<boolean>;
   createProject: (name: string, width: number, height: number, fps: number) => Promise<boolean>;
   openProject: (file?: File) => Promise<void>;
   openProjectByPath: (path: string) => Promise<void>;
@@ -255,6 +256,21 @@ export const useProject = create<State>((set, get) => ({
         });
     } catch (e) {
       set({ error: String(e) });
+    } finally {
+      set({ busy: false });
+    }
+  },
+  closeProject: async () => {
+    const { project, busy, autosaving, recovery } = get();
+    if (!project || busy || autosaving || recovery) return false;
+    set({ busy: true, playing: false, error: '' });
+    try {
+      if (native) await invoke('close_project', { projectId: project.id, revision: project.revision });
+      set({ session: get().session + 1, project: null, projectPath: null, saved: true, autosaveFailed: false, history: emptyHistory(), selected: null, frame: 0, message: 'Project session closed.' });
+      return true;
+    } catch (error) {
+      set({ error: String(error) });
+      return false;
     } finally {
       set({ busy: false });
     }

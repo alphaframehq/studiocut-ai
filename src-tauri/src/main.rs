@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
 use studiocut_ai::{create_project as create, project_file::ProjectFile, Project};
 use tauri::State;
 use tauri_plugin_dialog::DialogExt;
@@ -12,7 +15,68 @@ struct Workspace(
     // Remembered project file: set by open/save so autosave can write
     // without opening a dialog. `None` until the project is saved once.
     Mutex<Option<ProjectFile>>,
+    // Distinguishes close/reopen of the same project ID and revision.
+    AtomicU64,
 );
+
+impl Workspace {
+    fn generation(&self) -> u64 {
+        self.3.load(Ordering::Relaxed)
+    }
+    fn replace_session(
+        &self,
+        project: Project,
+        file: Option<ProjectFile>,
+        expected: Option<u64>,
+    ) -> Result<(), String> {
+        let mut current = self.0.lock().map_err(|e| e.to_string())?;
+        if expected.is_some_and(|generation| generation != self.generation()) {
+            return Err("Project session changed before the operation completed".into());
+        }
+        let mut history = self.1.lock().map_err(|e| e.to_string())?;
+        let mut path = self.2.lock().map_err(|e| e.to_string())?;
+        *current = Some(project);
+        *history = Default::default();
+        *path = file;
+        self.3.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn close(&self, id: uuid::Uuid, revision: u64) -> Result<(), String> {
+        let mut current = self.0.lock().map_err(|e| e.to_string())?;
+        if current
+            .as_ref()
+            .is_none_or(|project| project.id != id || project.revision != revision)
+        {
+            return Err("Project changed; review the current edit before closing".into());
+        }
+        let mut history = self.1.lock().map_err(|e| e.to_string())?;
+        let mut path = self.2.lock().map_err(|e| e.to_string())?;
+        *current = None;
+        *history = Default::default();
+        *path = None;
+        self.3.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn save_snapshot(&self) -> Result<(Project, u64, Option<ProjectFile>), String> {
+        let current = self.0.lock().map_err(|e| e.to_string())?;
+        let file = self.2.lock().map_err(|e| e.to_string())?;
+        Ok((
+            current.clone().ok_or("No project is open")?,
+            self.generation(),
+            file.clone(),
+        ))
+    }
+    fn remember_file(&self, generation: u64, file: ProjectFile) -> Result<(), String> {
+        let current = self.0.lock().map_err(|e| e.to_string())?;
+        if current.is_none() || generation != self.generation() {
+            return Err(
+                "The original project operation finished, but its session is no longer open".into(),
+            );
+        }
+        *self.2.lock().map_err(|e| e.to_string())? = Some(file);
+        Ok(())
+    }
+}
 
 #[derive(serde::Serialize)]
 struct OpenResult {
@@ -93,10 +157,12 @@ fn director_context(
     state: State<Workspace>,
     project_id: uuid::Uuid,
     revision: u64,
+    scope: Option<studiocut_ai::director::ContextScope>,
 ) -> Result<studiocut_ai::director::Context, String> {
-    Ok(studiocut_ai::director::context(&analysis_snapshot(
-        &state, project_id, revision,
-    )?))
+    studiocut_ai::director::context_scoped(
+        &analysis_snapshot(&state, project_id, revision)?,
+        &scope.unwrap_or_default(),
+    )
 }
 
 #[tauri::command]
@@ -182,6 +248,7 @@ async fn director_propose(
     previous_edl: Option<studiocut_ai::edl::Edl>,
     learned_preferences: Option<String>,
     vision: studiocut_ai::director::VisionRequest,
+    scope: Option<studiocut_ai::director::ContextScope>,
 ) -> Result<studiocut_ai::director::Proposal, String> {
     use tauri::Manager;
     license_gate(&app)?;
@@ -201,7 +268,7 @@ async fn director_propose(
     let project = analysis_snapshot(&state, project_id, revision)?;
     tauri::async_runtime::spawn_blocking(move || {
         let ai = app.state::<AiState>();
-        ai.director.propose(
+        ai.director.propose_scoped(
             &ai.credentials,
             &project,
             config,
@@ -211,6 +278,7 @@ async fn director_propose(
             previous,
             learned_preferences,
             vision,
+            scope.unwrap_or_default(),
         )
     })
     .await
@@ -259,11 +327,15 @@ async fn director_vision_preview(
     revision: u64,
     config: studiocut_ai::director::Config,
     vision: studiocut_ai::director::VisionRequest,
+    scope: Option<studiocut_ai::director::ContextScope>,
 ) -> Result<studiocut_ai::director::VisionPreview, String> {
     let project = analysis_snapshot(&state, project_id, revision)?;
-    Ok(studiocut_ai::director::vision_preview(
-        &project, &config, &vision,
-    ))
+    studiocut_ai::director::vision_preview_scoped(
+        &project,
+        &config,
+        &vision,
+        &scope.unwrap_or_default(),
+    )
 }
 
 #[tauri::command]
@@ -911,10 +983,7 @@ fn create_project(
     state: State<Workspace>,
 ) -> Result<Project, String> {
     let project = create(name, width, height, fps)?;
-    *state.0.lock().map_err(|e| e.to_string())? = Some(project.clone());
-    *state.1.lock().map_err(|e| e.to_string())? = Default::default();
-    // A new project has no file yet: never autosave over a previous one.
-    *state.2.lock().map_err(|e| e.to_string())? = None;
+    state.replace_session(project.clone(), None, None)?;
     Ok(project)
 }
 
@@ -923,6 +992,7 @@ async fn open_project(
     app: tauri::AppHandle,
     state: State<'_, Workspace>,
 ) -> Result<Option<OpenResult>, String> {
+    let generation = state.generation();
     let opened = tauri::async_runtime::spawn_blocking(
         move || -> Result<Option<(Project, ProjectFile)>, String> {
             let Some(selected) = app
@@ -941,9 +1011,7 @@ async fn open_project(
     .map_err(|e| e.to_string())??;
     if let Some((project, file)) = opened {
         let path = file.path.to_string_lossy().into_owned();
-        *state.0.lock().map_err(|e| e.to_string())? = Some(project.clone());
-        *state.1.lock().map_err(|e| e.to_string())? = Default::default();
-        *state.2.lock().map_err(|e| e.to_string())? = Some(file);
+        state.replace_session(project.clone(), Some(file), Some(generation))?;
         return Ok(Some(OpenResult { project, path }));
     }
     Ok(None)
@@ -952,13 +1020,21 @@ async fn open_project(
 #[tauri::command]
 async fn open_project_path(state: State<'_, Workspace>, path: String) -> Result<Project, String> {
     let path = std::path::PathBuf::from(path);
+    let generation = state.generation();
     let (project, file) = tauri::async_runtime::spawn_blocking(move || ProjectFile::open(&path))
         .await
         .map_err(|e| e.to_string())??;
-    *state.0.lock().map_err(|e| e.to_string())? = Some(project.clone());
-    *state.1.lock().map_err(|e| e.to_string())? = Default::default();
-    *state.2.lock().map_err(|e| e.to_string())? = Some(file);
+    state.replace_session(project.clone(), Some(file), Some(generation))?;
     Ok(project)
+}
+
+#[tauri::command]
+fn close_project(
+    state: State<Workspace>,
+    project_id: uuid::Uuid,
+    revision: u64,
+) -> Result<(), String> {
+    state.close(project_id, revision)
 }
 
 fn recovery_root(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -975,12 +1051,7 @@ async fn save_project(
     app: tauri::AppHandle,
     state: State<'_, Workspace>,
 ) -> Result<Option<String>, String> {
-    let project = state
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clone()
-        .ok_or("No project is open")?;
+    let (project, generation, _) = state.save_snapshot()?;
     let saved =
         tauri::async_runtime::spawn_blocking(move || -> Result<Option<ProjectFile>, String> {
             let Some(selected) = app
@@ -999,7 +1070,7 @@ async fn save_project(
         .map_err(|e| e.to_string())??;
     if let Some(file) = saved {
         let path = file.path.to_string_lossy().into_owned();
-        *state.2.lock().map_err(|e| e.to_string())? = Some(file);
+        state.remember_file(generation, file)?;
         Ok(Some(path))
     } else {
         Ok(None)
@@ -1013,13 +1084,8 @@ async fn save_project_silent(
     app: tauri::AppHandle,
     state: State<'_, Workspace>,
 ) -> Result<Option<String>, String> {
-    let project = state
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clone()
-        .ok_or("No project is open")?;
-    let Some(mut file) = state.2.lock().map_err(|e| e.to_string())?.clone() else {
+    let (project, generation, file) = state.save_snapshot()?;
+    let Some(mut file) = file else {
         return Ok(None);
     };
     let root = recovery_root(&app)?;
@@ -1030,23 +1096,19 @@ async fn save_project_silent(
     .await
     .map_err(|e| e.to_string())?;
     let path = file.path.to_string_lossy().into_owned();
-    *state.2.lock().map_err(|e| e.to_string())? = Some(file);
+    state.remember_file(generation, file)?;
     result?;
     Ok(Some(path))
 }
 
-fn active_project_file(state: &State<Workspace>, path: &str) -> Result<ProjectFile, String> {
-    let file = state
-        .2
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clone()
-        .ok_or("No saved project")?;
+fn active_project_file(state: &State<Workspace>, path: &str) -> Result<(ProjectFile, u64), String> {
+    let (_, generation, file) = state.save_snapshot()?;
+    let file = file.ok_or("No saved project")?;
     let requested = std::path::Path::new(path);
     if requested != file.path && requested.canonicalize().ok().as_ref() != Some(&file.path) {
         return Err("Project changed; reopen to inspect recovery.".into());
     }
-    Ok(file)
+    Ok((file, generation))
 }
 
 #[tauri::command]
@@ -1055,7 +1117,7 @@ fn check_recovery(
     state: State<Workspace>,
     path: String,
 ) -> Result<Option<RecoveryInfo>, String> {
-    let file = active_project_file(&state, &path)?;
+    let (file, _) = active_project_file(&state, &path)?;
     let Some(backup) = file.pending_recovery(&recovery_root(&app)?)? else {
         return Ok(None);
     };
@@ -1079,7 +1141,7 @@ async fn recover_project(
     state: State<'_, Workspace>,
     path: String,
 ) -> Result<Project, String> {
-    let mut file = active_project_file(&state, &path)?;
+    let (mut file, generation) = active_project_file(&state, &path)?;
     let root = recovery_root(&app)?;
     let (project, file) = tauri::async_runtime::spawn_blocking(move || {
         let project = file.recover(&root)?;
@@ -1087,9 +1149,7 @@ async fn recover_project(
     })
     .await
     .map_err(|e| e.to_string())??;
-    *state.0.lock().map_err(|e| e.to_string())? = Some(project.clone());
-    *state.1.lock().map_err(|e| e.to_string())? = Default::default();
-    *state.2.lock().map_err(|e| e.to_string())? = Some(file);
+    state.replace_session(project.clone(), Some(file), Some(generation))?;
     Ok(project)
 }
 
@@ -1099,9 +1159,9 @@ fn discard_recovery(
     state: State<Workspace>,
     path: String,
 ) -> Result<(), String> {
-    let mut file = active_project_file(&state, &path)?;
+    let (mut file, generation) = active_project_file(&state, &path)?;
     file.discard_recovery(&recovery_root(&app)?)?;
-    *state.2.lock().map_err(|e| e.to_string())? = Some(file);
+    state.remember_file(generation, file)?;
     Ok(())
 }
 
@@ -1462,6 +1522,7 @@ fn main() {
             create_project,
             open_project,
             open_project_path,
+            close_project,
             save_project,
             save_project_silent,
             check_recovery,
@@ -1537,6 +1598,31 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_clears_native_workspace_and_late_save_cannot_rebind_it() {
+        let workspace = Workspace::default();
+        let dir = tempfile::tempdir().unwrap();
+        let project = create("Test".into(), 1920, 1080, 30).unwrap();
+        let file = ProjectFile::save_new(&project, &dir.path().join("test.studiocut")).unwrap();
+        workspace
+            .replace_session(project.clone(), Some(file.clone()), None)
+            .unwrap();
+        let (_, first_session, _) = workspace.save_snapshot().unwrap();
+        assert!(workspace.close(project.id, project.revision + 1).is_err());
+        assert!(workspace.save_snapshot().is_ok());
+        workspace.close(project.id, project.revision).unwrap();
+        assert!(workspace.save_snapshot().is_err());
+        assert!(workspace.2.lock().unwrap().is_none());
+        assert!(workspace
+            .remember_file(first_session, file.clone())
+            .is_err());
+        workspace
+            .replace_session(project.clone(), Some(file.clone()), None)
+            .unwrap();
+        assert!(workspace.remember_file(first_session, file).is_err());
+        assert!(workspace.save_snapshot().is_ok());
+    }
 
     #[test]
     fn tool_runs_reports_ok_for_ffmpeg() {
