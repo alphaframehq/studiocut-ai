@@ -225,15 +225,30 @@ pub fn replace_tracks(
         .len() as u64
         > crate::MAX_PROJECT_BYTES
     {
-        return Err("Project file exceeds 1 MB".into());
+        return Err("Project file exceeds 4 MiB".into());
     }
     Ok(next)
 }
 
+#[derive(Clone)]
+struct HistorySnapshot {
+    tracks: Vec<Track>,
+    render_settings: crate::render_settings::RenderSettings,
+}
+
+impl HistorySnapshot {
+    fn capture(project: &Project) -> Self {
+        Self {
+            tracks: project.tracks.clone(),
+            render_settings: project.render_settings.clone(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct History {
-    past: Vec<Vec<Track>>,
-    future: Vec<Vec<Track>>,
+    past: Vec<HistorySnapshot>,
+    future: Vec<HistorySnapshot>,
 }
 
 impl History {
@@ -252,11 +267,39 @@ impl History {
             }
         }
         let next = replace_tracks(project, tracks, revision)?;
-        self.past.push(project.tracks.clone());
+        self.remember(project);
+        Ok(next)
+    }
+    fn remember(&mut self, project: &Project) {
+        self.past.push(HistorySnapshot::capture(project));
         if self.past.len() > HISTORY_LIMIT {
             self.past.remove(0);
         }
         self.future.clear();
+    }
+    pub fn apply_render_settings(
+        &mut self,
+        project: &Project,
+        settings: crate::render_settings::RenderSettings,
+        revision: u64,
+    ) -> Result<Project, String> {
+        if project.revision != revision {
+            return Err("Project changed; retry the mix/reframe edit".into());
+        }
+        settings.validate_change(project)?;
+        let mut next = project.clone();
+        next.render_settings = settings;
+        next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
+        next.schema_version = next.schema_version.max(3);
+        next.validate()?;
+        if serde_json::to_vec_pretty(&next)
+            .map_err(|e| e.to_string())?
+            .len() as u64
+            > crate::MAX_PROJECT_BYTES
+        {
+            return Err("Project file exceeds 4 MiB".into());
+        }
+        self.remember(project);
         Ok(next)
     }
     pub fn travel(&mut self, project: &Project, undo: bool) -> Result<Project, String> {
@@ -265,10 +308,12 @@ impl History {
         } else {
             (&mut self.future, &mut self.past)
         };
-        let tracks = from.last().ok_or("No history available")?.clone();
-        let next = replace_tracks(project, tracks, project.revision)?;
+        let snapshot = from.last().ok_or("No history available")?.clone();
+        let mut base = project.clone();
+        base.render_settings = snapshot.render_settings;
+        let next = replace_tracks(&base, snapshot.tracks, project.revision)?;
         from.pop();
-        to.push(project.tracks.clone());
+        to.push(HistorySnapshot::capture(project));
         if to.len() > HISTORY_LIMIT {
             to.remove(0);
         }

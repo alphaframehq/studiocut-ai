@@ -22,7 +22,7 @@ export type ReframePlan = { method: string; target: string; sourceWidth: number;
  * clamped to the track ends. Returns null when the plan has no
  * keyframes. The Rust side has the same interpolation
  * (`face::interpolate_focus`). */
-export function reframeFocusAt(plan: ReframePlan, tSeconds: number): { x: number; y: number } | null {
+export function reframeFocusAt(plan: Pick<ReframePlan, 'keyframes'>, tSeconds: number): { x: number; y: number } | null {
   const keys = plan.keyframes ?? [];
   if (!keys.length) return null;
   if (tSeconds <= keys[0].tSeconds) return { x: keys[0].focusX, y: keys[0].focusY };

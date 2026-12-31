@@ -1,5 +1,6 @@
 import type { Track, Clip } from './timeline';
 import { validateEffects } from './edl';
+import type { ReframeKeyframe } from './analysis';
 
 export type Asset = {
   id: string; sourcePath: string; name: string; sizeBytes: number; modifiedNs: string;
@@ -8,6 +9,13 @@ export type Asset = {
   videoCodec: string | null; audioCodec: string | null; sampleRate: number | null; channels: number | null; createdAt: number; bin: string;
 };
 export type Marker = { id: string; frame: number; label: string };
+export const MAX_PROJECT_BYTES = 4_194_304;
+export type FaceTrack = {
+  target: '9:16' | '1:1'; assetId: string; sourcePath: string; sourceModifiedNs: string;
+  sourceSizeBytes: number; sourceIn: number; duration: number; speed: number; keyframes: ReframeKeyframe[];
+};
+export type RenderSettings = { trackGains: Record<string, number>; faceTracks: Record<string, FaceTrack> };
+export const emptyRenderSettings = (): RenderSettings => ({ trackGains: {}, faceTracks: {} });
 export type Project = {
   schemaVersion: 1 | 2 | 3 | 4 | 5 | 6;
   id: string;
@@ -18,11 +26,70 @@ export type Project = {
   assets: Asset[];
   tracks: Track[];
   markers: Marker[];
+  renderSettings?: RenderSettings;
 };
 
 const uuid = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 const keys = (obj: object, allowed: string[]) => Object.keys(obj).every(key => allowed.includes(key));
 const uint = (n: number) => Number.isSafeInteger(n) && n >= 0;
+
+export function faceTrackMatches(project: Project, clip: Clip, plan: FaceTrack): boolean {
+  return clip.assetId === plan.assetId && clip.sourceIn === plan.sourceIn && clip.duration === plan.duration
+    && (clip.effects?.finishing?.speed ?? 1) === plan.speed
+    && project.assets.some(a => a.id === plan.assetId && a.sourcePath === plan.sourcePath
+      && a.modifiedNs === plan.sourceModifiedNs && a.sizeBytes === plan.sourceSizeBytes);
+}
+export function activeFaceTracks(project: Project): Record<string, FaceTrack> {
+  const result: Record<string, FaceTrack> = {};
+  const saved = project.renderSettings?.faceTracks ?? {};
+  for (const track of project.tracks.filter(t => t.kind === 'video')) {
+    for (const clip of track.clips) {
+      const plan = saved[clip.id];
+      if (plan && faceTrackMatches(project, clip, plan)) result[clip.id] = plan;
+    }
+  }
+  return result;
+}
+const mapObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+export function validateRenderSettings(settings: RenderSettings, fps: number): void {
+  if (!mapObject(settings) || !keys(settings, ['trackGains', 'faceTracks'])) throw new Error('Invalid project render settings.');
+  // Match Rust's serde defaults for missing optional fields. Nulls remain invalid.
+  if (settings.trackGains === undefined) settings.trackGains = {};
+  if (settings.faceTracks === undefined) settings.faceTracks = {};
+  if (!mapObject(settings.trackGains) || !mapObject(settings.faceTracks)) throw new Error('Invalid project render settings.');
+  const gains = Object.entries(settings.trackGains);
+  const faces = Object.entries(settings.faceTracks);
+  if (gains.length > 32 || faces.length > 2000 || gains.some(([id,gain]) => !uuid(id) || typeof gain !== 'number' || !Number.isFinite(gain) || gain < -60 || gain > 12)) throw new Error('Invalid project mixer decisions.');
+  for (const [id, plan] of faces as [string, FaceTrack][]) {
+    if (!uuid(id) || !mapObject(plan) || !keys(plan, ['target','assetId','sourcePath','sourceModifiedNs','sourceSizeBytes','sourceIn','duration','speed','keyframes'])
+        || !['9:16','1:1'].includes(plan.target) || !uuid(plan.assetId) || typeof plan.sourcePath !== 'string' || !plan.sourcePath || plan.sourcePath.includes('\0')
+        || typeof plan.sourceModifiedNs !== 'string' || !/^\d+$/.test(plan.sourceModifiedNs) || BigInt(plan.sourceModifiedNs) > (1n << 128n)-1n
+        || !uint(plan.sourceSizeBytes) || plan.sourceSizeBytes === 0 || !uint(plan.sourceIn) || plan.sourceIn > 21600*fps
+        || !uint(plan.duration) || plan.duration === 0 || plan.duration > 21600*fps || !Number.isFinite(plan.speed) || plan.speed < .25 || plan.speed > 4
+        || !Array.isArray(plan.keyframes) || !plan.keyframes.length || plan.keyframes.length > 256
+        || plan.keyframes.some((k,i) => !mapObject(k) || !keys(k,['tSeconds','focusX','focusY'])
+          || ![k.tSeconds,k.focusX,k.focusY].every(Number.isFinite) || k.tSeconds < 0 || k.tSeconds > plan.duration/fps+0.001
+          || k.focusX < 0 || k.focusX > 1 || k.focusY < 0 || k.focusY > 1 || (i > 0 && k.tSeconds <= plan.keyframes[i-1].tSeconds))) {
+      throw new Error('Invalid project face-tracking decision.');
+    }
+  }
+}
+export function validateRenderChange(project: Project, settings: RenderSettings): void {
+  validateRenderSettings(settings, project.settings.fps);
+  const previous = project.renderSettings ?? emptyRenderSettings();
+  for (const [id,gain] of Object.entries(settings.trackGains)) {
+    if (previous.trackGains[id] !== gain && !project.tracks.some(t => t.id === id && t.kind === 'audio' && !t.locked)) throw new Error('Choose an unlocked audio track.');
+  }
+  for (const id of Object.keys(previous.trackGains)) {
+    if (!(id in settings.trackGains) && project.tracks.some(t => t.id === id && t.locked)) throw new Error('Unlock the audio track before resetting gain.');
+  }
+  for (const [id,plan] of Object.entries(settings.faceTracks)) {
+    if (JSON.stringify(previous.faceTracks[id]) !== JSON.stringify(plan) && !project.tracks.some(t => t.kind === 'video' && !t.locked && t.clips.some(c => c.id === id && plan.speed === 1 && faceTrackMatches(project,c,plan)))) throw new Error('Face tracking requires an unchanged, unlocked picture clip.');
+  }
+  for (const id of Object.keys(previous.faceTracks)) {
+    if (!(id in settings.faceTracks) && project.tracks.some(t => t.locked && t.clips.some(c => c.id === id))) throw new Error('Unlock the picture track before resetting face tracking.');
+  }
+}
 
 export function validateProject(value: unknown): Project {
   if (!value || typeof value !== 'object') throw new Error('This file is not a StudioCut project.');
@@ -95,7 +162,8 @@ export function validateProject(value: unknown): Project {
     const [a, b] = pair;
     if (pair.length !== 2 || a.kind === b.kind || (a.clip.effects?.finishing?.speed ?? 1) !== (b.clip.effects?.finishing?.speed ?? 1) || ['assetId', 'start', 'sourceIn', 'duration'].some(k => a.clip[k as keyof Clip] !== b.clip[k as keyof Clip])) throw new Error('Linked clips must be a synchronized video/audio pair.');
   }
-  if (!keys(p, ['schemaVersion', 'id', 'name', 'revision', 'createdAt', 'settings', 'assets', 'tracks', 'markers']) || !keys(s, ['width', 'height', 'fps', 'audioSampleRate'])) throw new Error('This project contains unsupported fields.');
-  if (new TextEncoder().encode(JSON.stringify(p, null, 2)).length > 1048576) throw new Error('Project file exceeds 1 MB.');
+  if (!keys(p, ['schemaVersion', 'id', 'name', 'revision', 'createdAt', 'settings', 'assets', 'tracks', 'markers', 'renderSettings']) || !keys(s, ['width', 'height', 'fps', 'audioSampleRate'])) throw new Error('This project contains unsupported fields.');
+  if (p.renderSettings !== undefined) validateRenderSettings(p.renderSettings, s.fps);
+  if (new TextEncoder().encode(JSON.stringify(p, null, 2)).length > MAX_PROJECT_BYTES) throw new Error('Project file exceeds 4 MiB.');
   return p;
 }

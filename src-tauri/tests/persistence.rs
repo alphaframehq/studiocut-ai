@@ -134,3 +134,157 @@ fn failed_recovery_write_preserves_original() {
     assert_eq!(load_project(&path).unwrap(), base);
     assert_eq!(fs::read(root).unwrap(), b"untouched");
 }
+
+#[test]
+fn portable_decisions_round_trip_undo_and_ignore_changed_sources() {
+    use studiocut_ai::{
+        ai_gaps::ReframeKeyframe,
+        filtergraph::ExportSettings,
+        media::Asset,
+        render_settings::{FaceTrack, RenderSettings},
+        timeline::{Clip, History, Track},
+    };
+    use uuid::Uuid;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("portable.studiocut");
+    let mut base = create_project("Portable mix".into(), 1920, 1080, 30).unwrap();
+    base.schema_version = 6;
+    let asset = Asset {
+        id: Uuid::new_v4(),
+        source_path: "/fixture/take.mov".into(),
+        name: "take".into(),
+        size_bytes: 123,
+        modified_ns: "42".into(),
+        kind: "video".into(),
+        duration: Some(5.0),
+        width: Some(1920),
+        height: Some(1080),
+        fps: Some(30.0),
+        video_stream: Some(0),
+        audio_stream: Some(1),
+        video_codec: Some("h264".into()),
+        audio_codec: Some("aac".into()),
+        sample_rate: Some(48000),
+        channels: Some(2),
+        created_at: 0,
+        bin: String::new(),
+    };
+    let clip = Clip {
+        id: Uuid::new_v4(),
+        asset_id: asset.id,
+        link_id: None,
+        start: 0,
+        source_in: 12,
+        duration: 90,
+        caption: None,
+        effects: None,
+    };
+    let audio_id = Uuid::new_v4();
+    base.tracks = vec![
+        Track {
+            id: Uuid::new_v4(),
+            name: "Picture".into(),
+            kind: "video".into(),
+            muted: false,
+            solo: false,
+            locked: false,
+            clips: vec![clip.clone()],
+        },
+        Track {
+            id: audio_id,
+            name: "Dialogue".into(),
+            kind: "audio".into(),
+            muted: false,
+            solo: false,
+            locked: false,
+            clips: vec![],
+        },
+    ];
+    let face = FaceTrack {
+        target: "9:16".into(),
+        asset_id: asset.id,
+        source_path: asset.source_path.clone(),
+        source_modified_ns: asset.modified_ns.clone(),
+        source_size_bytes: asset.size_bytes,
+        source_in: clip.source_in,
+        duration: clip.duration,
+        speed: 1.0,
+        keyframes: vec![
+            ReframeKeyframe {
+                t_seconds: 0.0,
+                focus_x: 0.4,
+                focus_y: 0.6,
+            },
+            ReframeKeyframe {
+                t_seconds: 3.0,
+                focus_x: 0.7,
+                focus_y: 0.5,
+            },
+        ],
+    };
+    base.assets = vec![asset];
+    base.validate().unwrap();
+    let legacy = serde_json::to_string(&base).unwrap();
+    assert!(!legacy.contains("renderSettings"));
+    assert!(serde_json::from_str::<studiocut_ai::Project>(&legacy)
+        .unwrap()
+        .render_settings
+        .is_empty());
+    let mut choices = RenderSettings::default();
+    choices.track_gains.insert(audio_id, -3.5);
+    choices.face_tracks.insert(clip.id, face);
+    let mut history = History::default();
+    let current = history
+        .apply_render_settings(&base, choices.clone(), base.revision)
+        .unwrap();
+    assert_eq!(current.revision, base.revision + 1);
+    assert!(history
+        .apply_render_settings(&current, choices.clone(), base.revision)
+        .is_err());
+    let undo = history.travel(&current, true).unwrap();
+    assert!(undo.render_settings.is_empty());
+    let restored = history.travel(&undo, false).unwrap();
+    assert_eq!(restored.render_settings, choices);
+    save_project(&restored, &path).unwrap();
+    let reopened = load_project(&path).unwrap();
+    assert_eq!(reopened.render_settings, restored.render_settings);
+    assert!(!fs::read_to_string(&path).unwrap().contains("ffmpegFilter"));
+    let mut export = ExportSettings {
+        fill: "cover".into(),
+        aspect: "vertical".into(),
+        ..Default::default()
+    };
+    export.track_gains.insert(audio_id.to_string(), 12.0);
+    reopened
+        .render_settings
+        .apply_to_export(&reopened, &mut export);
+    assert_eq!(export.track_gains[&audio_id.to_string()], -3.5);
+    assert_eq!(export.face_tracks[&clip.id.to_string()].len(), 2);
+    let mut retrimmed = reopened.clone();
+    retrimmed.tracks[0].clips[0].source_in += 1;
+    retrimmed.validate().unwrap();
+    retrimmed
+        .render_settings
+        .apply_to_export(&retrimmed, &mut export);
+    assert!(export.face_tracks.is_empty());
+    assert_eq!(export.track_gains[&audio_id.to_string()], -3.5);
+    let mut relinked = reopened.clone();
+    relinked.assets[0].modified_ns = "43".into();
+    relinked
+        .render_settings
+        .apply_to_export(&relinked, &mut export);
+    assert!(export.face_tracks.is_empty());
+
+    let mut locked = reopened.clone();
+    locked.tracks[1].locked = true;
+    let mut changed = choices.clone();
+    changed.track_gains.insert(audio_id, 3.0);
+    assert!(history
+        .apply_render_settings(&locked, changed, locked.revision)
+        .is_err());
+    let mut invalid = choices;
+    invalid.track_gains.insert(audio_id, 13.0);
+    assert!(history
+        .apply_render_settings(&reopened, invalid, reopened.revision)
+        .is_err());
+}

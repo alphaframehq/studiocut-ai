@@ -672,6 +672,7 @@ mod tests {
                 clips: vec![clip(clip_id, asset_id, 0, 0, 900)],
             }],
             markers: vec![],
+            render_settings: Default::default(),
         };
         (project, asset_id, clip_id, track_id)
     }

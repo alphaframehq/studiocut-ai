@@ -26,6 +26,12 @@ Review the consent controls before using a cloud service.
 The browser preview supports project files and timeline edits. Use the desktop
 app for media import, model requests, FFmpeg analysis and rendering.
 
+### Portable mix and reframe choices
+
+Mixer gains now belong to the project, not the device. Select **Finish → Mixer**, choose a gain, and click **Apply gain**. A legacy device-local gain is offered as **Import device gain** until explicitly saved. Stored face-tracking keyframes follow the selected, original-speed source clip and matching cover export aspect. Trim, split, retime, or source replacement invalidates the old crop until it is tracked again; undo can restore a matching plan. Both decisions are revisioned and included in project save, recovery and edit undo.
+
+Existing v1–v6 files still open without migration. Projects with new render decisions include an optional extension field and require a current StudioCut build to reopen; project data never contains credentials or executable FFmpeg expressions. Project JSON is bounded at 4 MiB (32 tracks and 2,000 clips); original footage remains external.
+
 ## Features
 
 ### Editing

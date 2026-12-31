@@ -15,6 +15,7 @@ pub mod progress_channel;
 pub mod project_file;
 pub mod proxy;
 pub mod render;
+pub mod render_settings;
 pub mod scopes;
 pub mod thumbnail;
 pub mod timeline;
@@ -28,7 +29,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub const MAX_PROJECT_BYTES: u64 = 1_048_576;
+pub const MAX_PROJECT_BYTES: u64 = 4_194_304;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -61,6 +62,11 @@ pub struct Project {
     /// Timeline markers. Optional so v1–v6 files load with an empty list.
     #[serde(default)]
     pub markers: Vec<Marker>,
+    #[serde(
+        default,
+        skip_serializing_if = "render_settings::RenderSettings::is_empty"
+    )]
+    pub render_settings: render_settings::RenderSettings,
 }
 
 impl Project {
@@ -108,6 +114,7 @@ impl Project {
                 return Err("Invalid timeline marker".into());
             }
         }
+        self.render_settings.validate(s.fps)?;
         Ok(())
     }
 }
@@ -131,6 +138,7 @@ pub fn create_project(name: String, width: u32, height: u32, fps: u32) -> Result
         assets: vec![],
         tracks: vec![],
         markers: vec![],
+        render_settings: Default::default(),
     };
     project.validate()?;
     Ok(project)
@@ -143,7 +151,7 @@ pub fn load_project(path: &Path) -> Result<Project, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_PROJECT_BYTES {
-        return Err("Project file exceeds 1 MB".into());
+        return Err("Project file exceeds 4 MiB".into());
     }
     let project: Project =
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid project: {e}"))?;
@@ -179,7 +187,7 @@ pub fn save_project(project: &Project, path: &Path) -> Result<(), String> {
     }
     let bytes = serde_json::to_vec_pretty(project).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_PROJECT_BYTES {
-        return Err("Project file exceeds 1 MB".into());
+        return Err("Project file exceeds 4 MiB".into());
     }
     let parent = path
         .parent()

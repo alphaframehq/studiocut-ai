@@ -144,7 +144,7 @@ function App() {
     !locked && (!project || saved || window.confirm('Continue without saving your current changes?'));
   const closeProject = () => {
     if (!mayReplace()) return;
-    useProject.setState({ project: null, projectPath: null, saved: true, history: emptyHistory(), selected: null, playing: false, frame: 0, faceTracks: {}, message: 'Project session closed.', error: '' });
+    useProject.setState({ project: null, projectPath: null, saved: true, history: emptyHistory(), selected: null, playing: false, frame: 0, message: 'Project session closed.', error: '' });
     pendingDeepLink.current = null;
     location.hash = '#/projects';
     setRoute({ stage: 'projects' });

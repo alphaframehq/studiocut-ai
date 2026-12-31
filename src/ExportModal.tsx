@@ -3,6 +3,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useProject } from './store';
 import { getEncoderPreference, getExportUseProxy, getStyleDna, setExportUseProxy } from './preferences';
 import { mixerGainsForProject } from './AudioMixer';
+import { activeFaceTracks } from './project';
 import { renderPreflight } from './renderPreflight';
 import './finishing.css';
 type Job = {
@@ -33,7 +34,8 @@ const presets = [
   { id: 'reels', label: 'Reels · 9:16', aspect: 'vertical', height: 1920, fill: 'cover' },
 ] as const;
 export function ExportModal({ hidden = false }: { hidden?: boolean }) {
-  const { project, busy, faceTracks, recovery } = useProject();
+  const { project, busy, recovery } = useProject();
+  const faceTracks = project ? activeFaceTracks(project) : {};
   const dialog = useRef<HTMLDialogElement>(null);
   const progressCursor = useRef<Job | null>(null);
   const [open, setOpen] = useState(false),
@@ -61,7 +63,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
     for (const track of project.tracks)
       for (const clip of track.clips) {
         const plan = faceTracks[clip.id];
-        if (plan && plan.method === 'face-tracked' && plan.target === wanted && plan.keyframes.length) {
+        if (plan && plan.target === wanted && plan.keyframes.length) {
           tracks[clip.id] = plan.keyframes.map((k) => ({
             tSeconds: k.tSeconds,
             focusX: k.focusX,
@@ -219,7 +221,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
                     fill,
                     useProxy,
                     trackGains: mixerGainsForProject(
-                      project.id,
+                      project,
                       project.tracks.filter((t) => t.kind === 'audio').map((t) => t.id),
                     ),
                     faceTracks: exportFaceTracks,

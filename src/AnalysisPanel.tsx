@@ -1,3 +1,4 @@
+import { emptyRenderSettings, type FaceTrack } from './project';
 import { Fragment, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { native, useProject } from './store';
@@ -200,16 +201,26 @@ export function AnalysisPanel() {
         setStatus(plan.method === 'motion-weighted' ? `Motion-weighted reframe for ${plan.target}: crop follows the highest-motion region at the playhead (confidence ${plan.motionConfidence === null ? '—' : `${(plan.motionConfidence * 100).toFixed(0)}%`}) — no face detected.` : `Motion-weighted reframe fell back to a centre crop for ${plan.target}: the frames at the playhead were effectively static. No face detected.`);
       } else if (kind === 'face-reframe') {
         if (!clip || asset?.videoStream == null) throw new Error('Select a video clip first.');
+        if ((clip.effects?.finishing?.speed ?? 1) !== 1) throw new Error('Face-track original-speed picture; retiming requires fresh tracking support.');
         const plan = await invoke<ReframePlan>('reframe_face_track', { ...snapshot, target: reframeTarget });
         setReframe(plan);
+        const settings = project.renderSettings ?? emptyRenderSettings();
+        const faceTracks = { ...settings.faceTracks };
         if (plan.method === 'face-tracked') {
-          // Keep the plan for the preview and for cover export, keyed
-          // by clip id. A later fallback plan for the same clip clears
-          // it, so a stale track is never exported.
-          useProject.setState(s => ({ faceTracks: { ...s.faceTracks, [selected!]: plan } }));
-          setStatus(`Face-tracked reframe for ${plan.target}: crop follows the detected face across ${plan.keyframes.length} keyframes (face confidence ${plan.faceConfidence === null ? '—' : `${(plan.faceConfidence * 100).toFixed(0)}%`}). The preview follows the track; cover export applies the time-varying crop.`);
+          if (!asset || !selected || !['9:16','1:1'].includes(plan.target)) throw new Error('Invalid face-tracked result.');
+          const decision: FaceTrack = { target: plan.target as FaceTrack['target'], assetId: asset.id, sourcePath: asset.sourcePath,
+            sourceModifiedNs: asset.modifiedNs, sourceSizeBytes: asset.sizeBytes, sourceIn: clip.sourceIn, duration: clip.duration,
+            speed: clip.effects?.finishing?.speed ?? 1, keyframes: plan.keyframes };
+          faceTracks[selected] = decision;
+          useProject.setState({ busy: false });
+          await useProject.getState().setRenderSettings({ ...settings, faceTracks }, project.id, project.revision);
+          setStatus(`Face-tracked reframe for ${plan.target}: crop follows ${plan.keyframes.length} keyframes. Saved with the project; Undo restores the previous crop. The preview follows the track; matching cover export applies the time-varying crop.`);
         } else {
-          useProject.setState(s => { const next = { ...s.faceTracks }; delete next[selected!]; return { faceTracks: next }; });
+          if (selected && faceTracks[selected]) {
+            delete faceTracks[selected];
+            useProject.setState({ busy: false });
+            await useProject.getState().setRenderSettings({ ...settings, faceTracks }, project.id, project.revision);
+          }
           setStatus(`No face tracked consistently — fell back to ${plan.method} for ${plan.target}.`);
         }
       } else {

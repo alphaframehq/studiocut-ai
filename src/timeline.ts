@@ -1,4 +1,4 @@
-import { validateProject, type Project } from './project';
+import { validateProject, type Project, type RenderSettings } from './project';
 
 export type CaptionPreset = 'hormozi' | 'minimal' | 'documentary' | 'neon';
 export type CaptionWord = { text: string; start: number; end: number };
@@ -139,18 +139,19 @@ export function editTimeline(project: Project, edit: Edit): Project {
   return validateProject(next);
 }
 
-export type History = { past: Track[][]; future: Track[][] };
+type HistorySnapshot = { tracks: Track[]; renderSettings?: RenderSettings };
+export type History = { past: HistorySnapshot[]; future: HistorySnapshot[] };
 export const emptyHistory = (): History => ({ past: [], future: [] });
-export function remember(history: History, tracks: Track[]): History {
-  return { past: [...history.past, structuredClone(tracks)].slice(-HISTORY_LIMIT), future: [] };
+export function remember(history: History, project: Project): History {
+  return { past: [...history.past, structuredClone({ tracks: project.tracks, renderSettings: project.renderSettings })].slice(-HISTORY_LIMIT), future: [] };
 }
 export function travel(project: Project, history: History, direction: 'undo' | 'redo'): { project: Project; history: History } {
   const from = direction === 'undo' ? history.past : history.future;
   if (!from.length) throw new Error(`Nothing to ${direction}.`);
-  const tracks = structuredClone(from[from.length - 1]);
-  const current = structuredClone(project.tracks);
+  const { tracks, renderSettings } = structuredClone(from[from.length - 1]);
+  const current = structuredClone({ tracks: project.tracks, renderSettings: project.renderSettings });
   return {
-    project: validateProject({ ...project, schemaVersion: project.schemaVersion >= 6 ? 6 : project.schemaVersion >= 5 ? 5 : project.schemaVersion >= 4 || tracks.some(t => t.kind === 'caption') ? 4 : 3, revision: project.revision + 1, tracks }),
+    project: validateProject({ ...project, schemaVersion: project.schemaVersion >= 6 ? 6 : project.schemaVersion >= 5 ? 5 : project.schemaVersion >= 4 || tracks.some(t => t.kind === 'caption') ? 4 : 3, revision: project.revision + 1, tracks, renderSettings }),
     history: direction === 'undo'
       ? { past: from.slice(0, -1), future: [...history.future, current].slice(-HISTORY_LIMIT) }
       : { past: [...history.past, current].slice(-HISTORY_LIMIT), future: from.slice(0, -1) },

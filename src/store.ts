@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { validateProject, type Project, type Marker } from './project';
-import { addCaptions, rippleDelete, type ReframePlan } from './analysis';
+import { validateProject, validateRenderChange, MAX_PROJECT_BYTES, type RenderSettings, type Project, type Marker } from './project';
+import { addCaptions, rippleDelete } from './analysis';
 import { compileEdl } from './edl';
 import { editTimeline, emptyHistory, remember, travel, newId, type Edit, type History } from './timeline';
 import { addRecentProject } from './preferences';
@@ -23,11 +23,7 @@ type State = {
   frame: number;
   playing: boolean;
   selected: string | null;
-  // Face-tracked reframe plans, keyed by clip id, kept by Analysis
-  // §07 for the preview and for cover export. Entries are only ever
-  // read for clips in the current project, so plans from another
-  // project (clip ids are unique) are never applied.
-  faceTracks: Record<string, ReframePlan>;
+  setRenderSettings: (settings: RenderSettings, projectId: string, revision: number) => Promise<void>;
   seek: (frame: number) => void;
   replaceTracks: (tracks: import('./timeline').Track[], projectId: string, revision: number) => Promise<void>;
   edit: (edit: Edit) => Promise<void>;
@@ -75,8 +71,21 @@ export const useProject = create<State>((set, get) => ({
   frame: 0,
   playing: false,
   selected: null,
-  faceTracks: {},
   seek: (frame) => set({ frame: Math.max(0, Math.round(frame)), playing: false }),
+  setRenderSettings: async (settings, projectId, revision) => {
+    const { project, history, busy, recovery } = get();
+    if (!project || busy || recovery || project.id !== projectId || project.revision !== revision)
+      throw new Error('Project changed or busy; retry the mix/reframe edit.');
+    validateRenderChange(project, settings);
+    set({ busy: true, playing: false, error: '' });
+    try {
+      const candidate = validateProject({ ...project, schemaVersion: Math.max(3, project.schemaVersion) as Project['schemaVersion'], revision: revision + 1, renderSettings: settings });
+      const next = native ? validateProject(await invoke('set_render_settings', { projectId, revision, settings })) : candidate;
+      set({ project: next, saved: false, history: remember(history, project), message: 'Project render decisions updated. Undo restores previous settings.' });
+    } finally {
+      set({ busy: false });
+    }
+  },
   replaceTracks: async (tracks, projectId, revision) => {
     const { project, history, busy } = get();
     if (!project || busy) throw new Error('Project is unavailable or busy.');
@@ -91,7 +100,7 @@ export const useProject = create<State>((set, get) => ({
       set({
         project: next,
         saved: false,
-        history: remember(history, project.tracks),
+        history: remember(history, project),
         message: 'Finishing updated. Preview is approximate.',
       });
     } finally {
@@ -108,7 +117,7 @@ export const useProject = create<State>((set, get) => ({
       const next = native ? validateProject(await invoke('director_apply', { edl })) : candidate;
       set({
         project: next,
-        history: remember(history, project.tracks),
+        history: remember(history, project),
         saved: false,
         message: 'Approved proposal applied. Undo restores all edits together.',
         selected: null,
@@ -151,7 +160,7 @@ export const useProject = create<State>((set, get) => ({
       set({
         project: next,
         saved: false,
-        history: remember(history, project.tracks),
+        history: remember(history, project),
         ...(added ? { selected: added.id, frame: added.start } : edit.type === 'remove' ? { selected: null } : {}),
         message: added ? 'Clip added. Use Inspector to adjust it or Analysis for captions.' : 'Timeline updated.',
       });
@@ -189,7 +198,7 @@ export const useProject = create<State>((set, get) => ({
         : candidate;
       set({
         project: next,
-        history: remember(history, project.tracks),
+        history: remember(history, project),
         saved: false,
         selected: null,
         frame: 0,
@@ -270,7 +279,6 @@ export const useProject = create<State>((set, get) => ({
       set({
         session: get().session + 1,
         autosaveFailed: false,
-        faceTracks: {},
         project,
         saved: false,
         projectPath: null,
@@ -302,7 +310,7 @@ export const useProject = create<State>((set, get) => ({
         }
       } else {
         if (!file) return;
-        if (file.size > 1048576) throw new Error('Project file exceeds 1 MB.');
+        if (file.size > MAX_PROJECT_BYTES) throw new Error('Project file exceeds 4 MiB.');
         data = JSON.parse(await file.text());
       }
       if (data) {
@@ -310,7 +318,6 @@ export const useProject = create<State>((set, get) => ({
         set({
           session: get().session + 1,
           autosaveFailed: false,
-          faceTracks: {},
           project,
           saved: true,
           projectPath: openedPath,
@@ -342,7 +349,6 @@ export const useProject = create<State>((set, get) => ({
       set({
         session: get().session + 1,
         autosaveFailed: false,
-        faceTracks: {},
         project,
         saved: true,
         projectPath: path,
@@ -427,7 +433,6 @@ export const useProject = create<State>((set, get) => ({
       set({
         session: get().session + 1,
         autosaveFailed: false,
-        faceTracks: {},
         project,
         saved: false,
         recovery: null,

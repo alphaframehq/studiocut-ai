@@ -121,7 +121,7 @@ export class TimelinePlayer {
       // Mute and solo are already honoured in prepare(), which only
       // schedules audible tracks; gain changes apply to pieces
       // scheduled after the change (up to one 1-second window later).
-      const mixerLinear = gainDbToLinear(mixerGainDb(this.project.id, piece.trackId)) * (piece.clip.effects?.finishing?.gain ?? 1);
+      const mixerLinear = gainDbToLinear(mixerGainDb(this.project, piece.trackId)) * (piece.clip.effects?.finishing?.gain ?? 1);
       gain.gain.setValueAtTime(gainAt(keys, sourceFrame) * mixerLinear, start);
       for (const key of keys) if (key.frame > sourceFrame && key.frame < sourceFrame + duration * this.project.settings.fps * speed) gain.gain.linearRampToValueAtTime(key.gain * mixerLinear, start + (key.frame - sourceFrame) / (this.project.settings.fps*speed));
       gain.gain.linearRampToValueAtTime(gainAt(keys, sourceFrame + duration * this.project.settings.fps * speed) * mixerLinear, start + duration);

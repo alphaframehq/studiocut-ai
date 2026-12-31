@@ -73,6 +73,7 @@ fn project_with_clip(asset: &studiocut_ai::media::Asset, clip_id: Uuid) -> Proje
             }],
         }],
         markers: vec![],
+        render_settings: Default::default(),
     }
 }
 

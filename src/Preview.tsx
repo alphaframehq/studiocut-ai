@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { native, useProject } from './store';
-import { reframeFocusAt, type ReframePlan } from './analysis';
+import { reframeFocusAt } from './analysis';
 import { getEncoderPreference } from './preferences';
 import { audible, timelineEnd, type Clip } from './timeline';
-import type { Asset } from './project';
+import { activeFaceTracks, type Asset, type FaceTrack } from './project';
 import { mediaUrl, TimelinePlayer } from './playback';
 import { zoomAt } from './effects';
 import { EffectPreview } from './EffectPreview';
@@ -14,7 +14,7 @@ import './previewComposition.css';
 
 function PictureLayer({ asset, clip, trackName, frame, fps, playing, facePlan, attachmentVersion, proxyVersion }: {
   asset: Asset; clip: Clip; trackName: string; frame: number; fps: number; playing: boolean;
-  facePlan?: ReframePlan; attachmentVersion: number; proxyVersion: number;
+  facePlan?: FaceTrack; attachmentVersion: number; proxyVersion: number;
 }) {
   const video = useRef<HTMLVideoElement>(null);
   const image = useRef<HTMLImageElement>(null);
@@ -106,7 +106,8 @@ function PictureLayer({ asset, clip, trackName, frame, fps, playing, facePlan, a
 }
 
 export function Preview() {
-  const { project, playing, frame, faceTracks } = useProject();
+  const { project, playing, frame } = useProject();
+  const faceTracks = project ? activeFaceTracks(project) : {};
   const screen = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
   const [attachmentVersion, setAttachmentVersion] = useState(0);
@@ -150,7 +151,7 @@ export function Preview() {
   const top = layers.at(-1);
   // Maintain the existing single-shot tracked crop preview. Multiple layers stay
   // on the project canvas; the export-only cover crop may differ.
-  const facePlan = top && layers.length === 1 && faceTracks[top.clip.id]?.method === 'face-tracked' ? faceTracks[top.clip.id] : undefined;
+  const facePlan = top && layers.length === 1 && faceTracks[top.clip.id] ? faceTracks[top.clip.id] : undefined;
   const settings = project?.settings;
   const ratio = facePlan ? (facePlan.target === '9:16' ? 9/16 : 1) : settings ? settings.width / settings.height : 16/9;
   const width = Math.min(viewport.width, viewport.height * ratio);
@@ -171,7 +172,7 @@ export function Preview() {
     <div className="preview-footer"><span>{top ? `${top.asset.name} · ${layers.length} picture layer${layers.length === 1 ? '' : 's'}` : 'No visible picture'}</span>
       {hasGrade && <span>Grade preview is approximate; custom LUT and RGB balance are export-only.</span>}
       {facePlan && <span>Face-tracked {facePlan.target} preview is approximate — exact crop applies on export.</span>}
-      {!facePlan && layers.some(({clip}) => faceTracks[clip.id]?.method === 'face-tracked') && <span>Multiple layers use the project canvas; tracked cover crop applies on export.</span>}
+      {!facePlan && layers.some(({clip}) => !!faceTracks[clip.id]) && <span>Multiple layers use the project canvas; tracked cover crop applies on export.</span>}
       {encoderNote && <span>{encoderNote}</span>}
       <span>{playing ? 'Playing · audio clock' : 'Paused'}</span></div>
   </section>;

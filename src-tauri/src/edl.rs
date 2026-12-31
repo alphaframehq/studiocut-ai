@@ -514,7 +514,7 @@ pub fn compile(project: &Project, edl: &Edl) -> Result<Project, String> {
         .len() as u64
         > crate::MAX_PROJECT_BYTES
     {
-        return Err("Project exceeds 1 MB".into());
+        return Err("Project exceeds 4 MiB".into());
     }
     Ok(next)
 }

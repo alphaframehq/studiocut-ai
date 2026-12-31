@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useProject } from './store';
 import { audible } from './timeline';
+import { emptyRenderSettings, type Project } from './project';
 
 /** Mixer gain helpers. These mirror `audio_gain` in
  * `src-tauri/src/scopes.rs`; keep the two in agreement. */
@@ -30,17 +31,21 @@ function gainKey(projectId: string, trackId: string) {
   return `studiocut-mixer-gain:${projectId}:${trackId}`;
 }
 
-/** Stored mixer gain for one track, in dB. Unstored tracks read 0 dB. */
-export function mixerGainDb(projectId: string, trackId: string): number {
-  const stored = Number(localStorage.getItem(gainKey(projectId, trackId)));
-  return Number.isFinite(stored) ? clampGainDb(stored) : 0;
+/** Project-bound mixer gain; device-local legacy values require explicit import. */
+export function mixerGainDb(project: Project, trackId: string): number {
+  return clampGainDb(project.renderSettings?.trackGains[trackId] ?? 0);
+}
+function legacyMixerGain(projectId: string, trackId: string): number | null {
+  try {
+    const raw = localStorage.getItem(gainKey(projectId, trackId));
+    return raw !== null && Number.isFinite(Number(raw)) ? clampGainDb(Number(raw)) : null;
+  } catch { return null; }
 }
 
-/** Stored mixer gains for the given tracks, keyed by track id, for
- * export and preview playback. Tracks without a stored gain read 0 dB. */
-export function mixerGainsForProject(projectId: string, trackIds: string[]): Record<string, number> {
+/** Only currently present tracks participate in preview/export. */
+export function mixerGainsForProject(project: Project, trackIds: string[]): Record<string, number> {
   const gains: Record<string, number> = {};
-  for (const trackId of trackIds) gains[trackId] = mixerGainDb(projectId, trackId);
+  for (const trackId of trackIds) gains[trackId] = mixerGainDb(project, trackId);
   return gains;
 }
 
@@ -63,23 +68,28 @@ function LoudnessMeter({ loudness, gainDb }: { loudness: TrackLoudness; gainDb: 
 }
 
 function MixerTrack({ trackId }: { trackId: string }) {
-  const { project, edit } = useProject();
+  const { project, edit, busy, setRenderSettings } = useProject();
   const track = project?.tracks.find(t => t.id === trackId);
   const [gainDb, setGainDb] = useState(0);
+  const savedGain = project ? mixerGainDb(project, trackId) : 0;
   const [loudness, setLoudness] = useState<TrackLoudness>(null);
   const [measuring, setMeasuring] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => {
-    if (project) setGainDb(mixerGainDb(project.id, trackId));
     setLoudness(null);
   }, [project?.id, trackId]);
+  useEffect(() => { setGainDb(savedGain); }, [savedGain, project?.id, trackId]);
   if (!project || !track) return null;
   const clips = track.clips.map(c => ({ clip: c, asset: project.assets.find(a => a.id === c.assetId) })).filter(c => c.asset?.audioStream != null);
   const firstClip = clips[0];
-  const changeGain = (value: number) => {
-    const clamped = clampGainDb(value);
-    setGainDb(clamped);
-    localStorage.setItem(gainKey(project.id, trackId), String(clamped));
+  const legacy = project.renderSettings?.trackGains[trackId] === undefined ? legacyMixerGain(project.id, trackId) : null;
+  const applyGain = async (value: number) => {
+    setError('');
+    const settings = project.renderSettings ?? emptyRenderSettings();
+    try {
+      await setRenderSettings({ ...settings, trackGains: { ...settings.trackGains, [trackId]: clampGainDb(value) } }, project.id, project.revision);
+      setGainDb(clampGainDb(value));
+    } catch(e) { setError(String(e)); }
   };
   const measure = async () => {
     if (!firstClip) return;
@@ -104,17 +114,22 @@ function MixerTrack({ trackId }: { trackId: string }) {
     </div>
     <label style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 11, marginTop: 10 }}>
       Gain
-      <input aria-label={`Gain for ${track.name}`} type="range" min={MIN_GAIN_DB} max={MAX_GAIN_DB} step={0.5} value={gainDb} onChange={e => changeGain(Number(e.currentTarget.value))} style={{ flex: 1, accentColor: '#b2d789' }} />
+      <input aria-label={`Gain for ${track.name}`} type="range" min={MIN_GAIN_DB} max={MAX_GAIN_DB} step={0.5} value={gainDb} disabled={busy || track.locked} onChange={e => setGainDb(clampGainDb(Number(e.currentTarget.value)))} style={{ flex: 1, accentColor: '#b2d789' }} />
       <output>{gainDb >= 0 ? '+' : ''}{gainDb.toFixed(1)} dB</output>
       <span className="finish-note">×{gainDbToLinear(gainDb).toFixed(2)}</span>
     </label>
+    <div style={{display:'flex', gap: 8, alignItems:'center'}}>
+      <button className="button secondary" disabled={busy || track.locked || gainDb === savedGain} onClick={() => void applyGain(gainDb)}>Apply gain</button>
+      {gainDb !== savedGain && <span className="finish-note">Draft gain; apply to preview and export.</span>}
+      {legacy !== null && <button className="button secondary" disabled={busy || track.locked} onClick={() => void applyGain(legacy)}>Import device gain ({legacy} dB)</button>}
+    </div>
     {error && <p className="error" role="alert">{error}</p>}
     <div style={{ marginTop: 8 }}>
       {firstClip
         ? <button className="button secondary" onClick={() => void measure()} disabled={measuring}>{measuring ? 'Measuring…' : `Measure loudness — ${firstClip.asset?.name ?? 'clip'}`}</button>
         : <p className="finish-note">No clip with audio on this track.</p>}
     </div>
-    <LoudnessMeter loudness={loudness} gainDb={gainDb} />
+    <LoudnessMeter loudness={loudness} gainDb={savedGain} />
   </article>;
 }
 
@@ -124,7 +139,7 @@ export function AudioMixer() {
   return <section className="audio-mixer" aria-label="Audio mixer">
     <header><strong>Audio Mixer</strong><span>GAIN · MUTE · SOLO · LOUDNESS</span></header>
     <p className="finish-note">
-      Mute and solo apply immediately in preview. Gain is applied in preview playback and on export.
+      Mute and solo apply immediately. Apply gain to save it with the project, in preview playback and on export. Undo restores previous settings.
     </p>
     {audioTracks.length === 0
       ? <p className="finish-note">Add an audio track to mix it here.</p>

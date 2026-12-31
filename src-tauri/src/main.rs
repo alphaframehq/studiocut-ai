@@ -769,6 +769,27 @@ fn edit_timeline(
 }
 
 #[tauri::command]
+fn set_render_settings(
+    state: State<Workspace>,
+    project_id: uuid::Uuid,
+    revision: u64,
+    settings: studiocut_ai::render_settings::RenderSettings,
+) -> Result<Project, String> {
+    let mut current = state.0.lock().map_err(|e| e.to_string())?;
+    let project = current.as_ref().ok_or("No project is open")?;
+    if project.id != project_id {
+        return Err("Project changed; retry the mix/reframe edit".into());
+    }
+    let next = state
+        .1
+        .lock()
+        .map_err(|e| e.to_string())?
+        .apply_render_settings(project, settings, revision)?;
+    *current = Some(next.clone());
+    Ok(next)
+}
+
+#[tauri::command]
 fn set_markers(
     state: State<Workspace>,
     markers: Vec<studiocut_ai::Marker>,
@@ -1271,7 +1292,7 @@ async fn import_media(
                             .len() as u64
                             > studiocut_ai::MAX_PROJECT_BYTES
                         {
-                            errors.push(format!("{}: project would exceed 1 MB", path.display()));
+                            errors.push(format!("{}: project would exceed 4 MiB", path.display()));
                         } else {
                             project = next;
                         }
@@ -1362,7 +1383,7 @@ fn export_start(
     project_id: uuid::Uuid,
     revision: u64,
     output: String,
-    settings: studiocut_ai::filtergraph::ExportSettings,
+    mut settings: studiocut_ai::filtergraph::ExportSettings,
 ) -> Result<studiocut_ai::render::Snapshot, String> {
     license_gate(&app)?;
     use tauri::Manager;
@@ -1375,6 +1396,9 @@ fn export_start(
     if project.id != project_id || project.revision != revision {
         return Err("Project changed; reopen export".into());
     }
+    project
+        .render_settings
+        .apply_to_export(&project, &mut settings);
     let root = app
         .path()
         .app_local_data_dir()
@@ -1451,6 +1475,7 @@ fn main() {
             remove_asset,
             relink_asset,
             set_markers,
+            set_render_settings,
             edit_timeline,
             playback_source,
             audio_chunk,

@@ -72,7 +72,7 @@ fn project_bytes(project: &Project) -> Result<Vec<u8>, String> {
     project.validate()?;
     let bytes = serde_json::to_vec_pretty(project).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_PROJECT_BYTES {
-        return Err("Project file exceeds 1 MB".into());
+        return Err("Project file exceeds 4 MiB".into());
     }
     Ok(bytes)
 }
