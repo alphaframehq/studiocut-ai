@@ -45,3 +45,27 @@ test('invalid AI finish commands fail atomically, including locked and out-of-so
   expect(() => compileEdl(p, edl(p, [grade, { ...audio, gain: 9 } as Operation]))).toThrow();
   expect(p.tracks[0].clips[0].effects?.finishing).toBeUndefined();
 });
+
+test('retime changes both linked media speeds without altering duration or grade, rejects insufficient source', () => {
+  const p = project();
+  const output = compileEdl(p, edl(p, [grade, { type: 'retime', clipId: id(3), speed: 0.5 }]));
+  expect(output.tracks.map(t => t.clips[0].effects?.finishing?.speed)).toEqual([0.5, 0.5]);
+  expect(output.tracks.map(t => t.clips[0].duration)).toEqual([75, 75]);
+  expect(output.tracks[0].clips[0].effects?.finishing?.brightness).toBe(0.1);
+  expect(() => compileEdl(p, edl(p, [{ type: 'retime', clipId: id(5), speed: 2 }]))).toThrow(/source bounds/);
+  const locked = project();
+  locked.tracks[1].locked = true;
+  expect(() => compileEdl(locked, edl(locked, [{ type: 'retime', clipId: id(3), speed: 0.5 }]))).toThrow(/locked track/);
+});
+
+test('AI picture mask actions apply and clear the portable mask while retaining grade and rejecting unsafe targets', () => {
+  const p = project();
+  const mask: Operation = { type: 'mask', clipId: id(3), mask: { shape: 'ellipse', x: 0.5, y: 0.5, width: 0.6, height: 0.4, feather: 0.2 } };
+  const next = compileEdl(p, edl(p, [grade, mask]));
+  expect(next.tracks[0].clips[0].effects?.finishing?.mask).toMatchObject({ shape: 'ellipse', width: 0.6 });
+  const cleared = compileEdl(next, edl(next, [{ type: 'clearMask', clipId: id(3) }]));
+  expect(cleared.tracks[0].clips[0].effects?.finishing?.mask).toBeUndefined();
+  expect(cleared.tracks[0].clips[0].effects?.finishing?.brightness).toBe(0.1);
+  expect(() => compileEdl(p, edl(p, [{ ...mask, clipId: id(5) }]))).toThrow();
+  expect(() => compileEdl(p, edl(p, [{ ...mask, mask: { shape: 'ellipse', x: 0.95, y: 0.5, width: 0.6, height: 0.4, feather: 0.2 } }]))).toThrow();
+});

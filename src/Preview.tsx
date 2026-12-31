@@ -10,6 +10,7 @@ import { zoomAt } from './effects';
 import { EffectPreview } from './EffectPreview';
 import { PROXY_TOGGLED_EVENT, isProxyPreferred } from './ProxyToggle';
 import { pictureLayers, transformAt } from './previewComposition';
+import { maskStyle } from './maskPreview';
 import './previewComposition.css';
 
 function PictureLayer({ asset, clip, trackName, frame, fps, playing, facePlan, attachmentVersion, proxyVersion }: {
@@ -90,7 +91,7 @@ function PictureLayer({ asset, clip, trackName, frame, fps, playing, facePlan, a
   }
   return <div className="picture-layer" data-track={trackName} data-clip-id={clip.id} aria-label={`Picture layer: ${trackName} — ${asset.name}`}>
     <div className="picture-transform" style={{ transform: `translate(${transform.x*100}%, ${transform.y*100}%) scale(${transform.scale})`, opacity: transform.opacity }}>
-      <div className="picture-crop">
+      <div className="picture-crop" style={maskStyle(finish?.mask)}>
         <div className="effect-stage picture-zoom" style={{ transform: `scale(${zoom.scale})`, transformOrigin: `${zoom.x*100}% ${zoom.y*100}%`, filter: grade || undefined }}>
           {source?.url && (asset.kind === 'image'
             ? <img key={source.url} ref={image} src={source.url} alt={asset.name} style={mediaStyle} onError={onMediaError} />

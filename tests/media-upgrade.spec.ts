@@ -89,3 +89,61 @@ test('long-form preflight preserves one continuous stateless audio bed, but refu
   await page.getByRole('button',{name:'Export',exact:true}).click();
   await expect(page.getByLabel('Render preflight')).toContainText('without a safe cut between them');
 });
+
+test('rectangle and ellipse clip masks feather real pixels, validate bounds and persist with undo', async ({page}) => {
+  const red=await png(page,'#ff0000'), blue=await png(page,'#0000ff');
+  const finishing={speed:1,brightness:0,contrast:1,saturation:1,balance:[0,0,0],cube:null,
+    transforms:[{frame:0,scale:1,x:0,y:0,opacity:0.8}],denoise:false,level:false,role:'normal',autoDuck:false,gain:1};
+  await open(page,project([imageAsset(2,'red.png',red.length),imageAsset(3,'blue.png',blue.length)],[
+    track(10,'Top',[{...clip(11,2),effects:{zoom:[],lut:null,duck:[],finishing}}]),
+    track(20,'Base',[clip(21,3)])
+  ]));
+  await page.getByLabel('Reattach red.png').setInputFiles({name:'red.png',mimeType:'image/png',buffer:red});
+  await page.getByLabel('Reattach blue.png').setInputFiles({name:'blue.png',mimeType:'image/png',buffer:blue});
+  await page.getByRole('button',{name:'Select red.png on Top at frame 0',exact:true}).click();
+  await page.getByRole('link',{name:'Finish',exact:true}).click();
+  await page.getByText('Clip mask',{exact:true}).click();
+  await page.getByLabel('Mask shape').selectOption('rectangle');
+  await page.getByLabel('Mask width (%)').fill('110');
+  await page.getByRole('button',{name:'Apply clip mask'}).click();
+  await expect(page.getByText('Mask must fit inside the canvas',{exact:false})).toBeVisible();
+  await page.getByLabel('Mask width (%)').fill('60');
+  await page.getByLabel('Feather (%)').fill('50');
+  await page.getByRole('button',{name:'Apply clip mask'}).click();
+  await expect(page.locator('.picture-layer').last().locator('.picture-crop')).toHaveCSS('mask-image',/linear-gradient/);
+  async function colors() {
+    await expect.poll(async()=>page.locator('.picture-layer img').evaluateAll(imgs=>imgs.filter(i=>(i as HTMLImageElement).naturalWidth>0).length)).toBe(2);
+    const pixels=await page.locator('.picture-composition').screenshot();
+    return page.evaluate(async base64=>{
+      const i=new Image();i.src='data:image/png;base64,'+base64;await i.decode();
+      const c=document.createElement('canvas');c.width=i.width;c.height=i.height;
+      const ctx=c.getContext('2d')!;ctx.drawImage(i,0,0);
+      const sample=(x:number,y:number)=>Array.from(ctx.getImageData(Math.floor(x*c.width),Math.floor(y*c.height),1,1).data);
+      return {center:sample(.5,.5),outside:sample(.05,.5),edge:sample(.275,.5),corner:sample(.27,.27)};
+    },pixels.toString('base64'));
+  }
+  const rectangle=await colors();
+  expect(rectangle.center[0]).toBeGreaterThan(185);
+  expect(rectangle.outside[2]).toBeGreaterThan(230);
+  expect(rectangle.edge[0]).toBeGreaterThan(70);expect(rectangle.edge[0]).toBeLessThan(140);
+  expect(rectangle.corner[0]).toBeGreaterThan(25);
+  await page.getByRole('button',{name:'Undo',exact:true}).click();
+  await expect(page.locator('.picture-layer').last().locator('.picture-crop')).toHaveCSS('mask-image','none');
+  await page.getByRole('button',{name:'Redo',exact:true}).click();
+  await expect(page.locator('.picture-layer').last().locator('.picture-crop')).toHaveCSS('mask-image',/linear-gradient/);
+  await page.getByRole('button',{name:'Select red.png on Top at frame 0',exact:true}).click();
+  await page.getByLabel('Mask shape').selectOption('ellipse');
+  await page.getByRole('button',{name:'Apply clip mask'}).click();
+  await expect(page.locator('.picture-layer').last().locator('.picture-crop')).toHaveCSS('mask-image',/radial-gradient/);
+  const ellipse=await colors();
+  expect(ellipse.center[0]).toBeGreaterThan(185);
+  expect(ellipse.corner[2]).toBeGreaterThan(230);expect(ellipse.corner[0]).toBeLessThan(20);
+  await page.locator('.preview-heading').click();
+  const [download]=await Promise.all([page.waitForEvent('download'),page.keyboard.press('Control+s')]);
+  const fs=await import('node:fs/promises');
+  const saved=JSON.parse(await fs.readFile((await download.path())!,'utf8'));
+  expect(saved.tracks[0].clips[0].effects.finishing.mask).toEqual({shape:'ellipse',x:.5,y:.5,width:.6,height:.6,feather:.5});
+  // Reopen the actual project file to verify the durable optional field.
+  await open(page,saved);
+  await expect(page.locator('.picture-layer').last().locator('.picture-crop')).toHaveCSS('mask-image',/radial-gradient/);
+});

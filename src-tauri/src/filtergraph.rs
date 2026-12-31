@@ -138,6 +138,33 @@ pub fn enabled(track: &Track, tracks: &[Track]) -> bool {
 fn number(n: f64) -> String {
     format!("{n:.8}")
 }
+/// Clip-local opacity mask in the fitted/zoomed output canvas. Feather is
+/// a fraction of each half-axis; multiplying rectangle ramps reproduces
+/// intersecting CSS alpha gradients, including corners. Pixel centers avoid
+/// a systematic half-pixel shift relative to browser composition.
+fn mask_alpha(mask: &finishing::ClipMask) -> String {
+    let x = format!(
+        "abs(((X+0.5)/W-{})/{})",
+        number(mask.x),
+        number(mask.width / 2.0)
+    );
+    let y = format!(
+        "abs(((Y+0.5)/H-{})/{})",
+        number(mask.y),
+        number(mask.height / 2.0)
+    );
+    let alpha = |distance: &str| {
+        if mask.feather == 0.0 {
+            format!("lte({distance},1)")
+        } else {
+            format!("clip((1-({distance}))/{},0,1)", number(mask.feather))
+        }
+    };
+    match mask.shape {
+        finishing::MaskShape::Rectangle => format!("({})*({})", alpha(&x), alpha(&y)),
+        finishing::MaskShape::Ellipse => alpha(&format!("sqrt(pow({x},2)+pow({y},2))")),
+    }
+}
 fn curve(keys: &[(u32, f64)], time: &str, default: f64) -> String {
     let Some(last) = keys.last() else {
         return number(default);
@@ -572,21 +599,21 @@ fn compile_graph(
                             default,
                         )
                     };
-                if !f.transforms.is_empty() {
-                    let scale = keys(|k| k.scale, &time, 1.0);
+                if !f.transforms.is_empty() || f.mask.is_some() {
                     let opacity = keys(|k| k.opacity, &time.replace('t', "T"), 1.0);
-                    // geq runs BEFORE the animated scale: geq requires
-                    // constant-size input frames (it declares no dynamic
-                    // frame-size support), while scale with eval=frame
-                    // changes the frame size on every frame. FFmpeg 9
-                    // rejects that size change at geq ("Frame size or
-                    // format changed without filter graph
-                    // reinitialization"). The overlay downstream accepts
-                    // varying sizes, so the scale stays last. The visual
-                    // result is unchanged: geq only copies the colour
-                    // planes and sets a uniform alpha, which scale then
-                    // scales along with the frame.
-                    chain.push_str(&format!(",format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='255*({opacity})',scale=w='max(2,trunc({w}*({scale})/2)*2)':h='max(2,trunc({h}*({scale})/2)*2)':eval=frame"));
+                    let mask = f
+                        .mask
+                        .as_ref()
+                        .map(mask_alpha)
+                        .unwrap_or_else(|| "1".into());
+                    // geq needs constant-sized input; generate alpha before
+                    // animated scale. The mask therefore follows the existing
+                    // clip transforms without changing its source-frame keys.
+                    chain.push_str(&format!(",format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='255*({opacity})*({mask})'"));
+                    if !f.transforms.is_empty() {
+                        let scale = keys(|k| k.scale, &time, 1.0);
+                        chain.push_str(&format!(",scale=w='max(2,trunc({w}*({scale})/2)*2)':h='max(2,trunc({h}*({scale})/2)*2)':eval=frame"));
+                    }
                 }
                 chain.push_str(&format!(",setpts=PTS+{}/TB[v{input}]", number(start)));
                 nodes.push(chain);

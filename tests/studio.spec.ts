@@ -220,7 +220,7 @@ for (const fail of [false, true])
     await page.getByLabel(/I approve sending/).check();
     await button(page, 'Run three passes').click();
     if (fail) {
-      await expect(page.getByText(/Simulated failure/).first()).toBeVisible();
+      await expect(page.getByRole('complementary', { name: 'Chat and edit approval' }).getByText(/Simulated failure/)).toBeVisible();
       await button(page, 'Review Picture editor').click();
     }
     await expect(page.getByRole('heading', { name: fail ? 'Pass 1' : 'Pass 3' })).toBeVisible();

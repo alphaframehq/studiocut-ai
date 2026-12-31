@@ -1,6 +1,6 @@
 import { validateProject, type Project } from './project';
 import { rippleDelete } from './analysis';
-import { defaultFinishing, validateFinishing, type TransformKey } from './finishing';
+import { defaultFinishing, validateFinishing, validateMask, type ClipMask, type TransformKey } from './finishing';
 import { sourceOffset, type Clip, type Track, type ZoomKey, type GainKey, type Lut } from './timeline';
 
 export type Operation =
@@ -18,13 +18,16 @@ export type Operation =
   | { type: 'captionStyle'; clipId: string; caption: NonNullable<Clip['caption']> }
   | { type: 'grade'; clipId: string; brightness: number; contrast: number; saturation: number; balance: [number, number, number] }
   | { type: 'transform'; clipId: string; keys: TransformKey[] }
+  | { type: 'retime'; clipId: string; speed: number }
+  | { type: 'mask'; clipId: string; mask: ClipMask }
+  | { type: 'clearMask'; clipId: string }
   | { type: 'audioFinish'; clipId: string; denoise: boolean; level: boolean; role: 'normal' | 'voice' | 'music'; autoDuck: boolean; gain: number };
 export type Edl = { version: 1; projectId: string; baseRevision: number; summary: string; operations: Operation[] };
 const fields: Record<Operation['type'], string[]> = {
   addTrack: ['trackId', 'name', 'kind'], insert: ['trackId', 'clip'], broll: ['trackId', 'clip'], sfx: ['trackId', 'clip'], captions: ['trackId', 'clip'],
   move: ['clipId', 'start'], trim: ['clipId', 'start', 'sourceIn', 'duration'], split: ['clipId', 'frame', 'rightIds', 'rightLinkId'], delete: ['clipId'], ripple: ['start', 'end'],
   jCut: ['clipId', 'frames'], lCut: ['clipId', 'frames'], zoom: ['clipId', 'keys'], lut: ['clipId', 'preset'], duck: ['clipId', 'keys'], captionStyle: ['clipId', 'caption'],
-  grade: ['clipId', 'brightness', 'contrast', 'saturation', 'balance'], transform: ['clipId', 'keys'], audioFinish: ['clipId', 'denoise', 'level', 'role', 'autoDuck', 'gain'],
+  grade: ['clipId', 'brightness', 'contrast', 'saturation', 'balance'], transform: ['clipId', 'keys'], retime: ['clipId', 'speed'], mask: ['clipId','mask'], clearMask: ['clipId'], audioFinish: ['clipId', 'denoise', 'level', 'role', 'autoDuck', 'gain'],
 };
 const uuid = (s: unknown): s is string => typeof s === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
 const uint = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && n <= 4294967295;
@@ -71,6 +74,8 @@ export function parseEdl(value: unknown): Edl {
     if (op.type === 'lut' && !['identity', 'warm', 'cool'].includes(op.preset as string)) throw new Error('Unsupported LUT.');
     if (op.type === 'captionStyle') caption(op.caption);
     if (op.type === 'grade') validateFinishing({ ...defaultFinishing(), brightness: op.brightness, contrast: op.contrast, saturation: op.saturation, balance: op.balance }, 'video', 4294967295);
+    if (op.type === 'mask') validateMask(op.mask);
+    if (op.type === 'retime' && (typeof op.speed !== 'number' || !Number.isFinite(op.speed) || op.speed < 0.25 || op.speed > 4)) throw new Error('Speed must be 0.25–4×.');
     if (op.type === 'transform') validateFinishing({ ...defaultFinishing(), transforms: op.keys }, 'video', 4294967295);
     if (op.type === 'audioFinish') validateFinishing({ ...defaultFinishing(), denoise: op.denoise, level: op.level, role: op.role, autoDuck: op.autoDuck, gain: op.gain }, 'audio', 4294967295);
   }
@@ -122,7 +127,19 @@ export function compileEdl(project: Project, value: unknown): Project {
         if (op.type === 'duck') clip.effects.duck = structuredClone(op.keys); break;
       }
       case 'captionStyle': targets(op.clipId, false)[0].clip.caption = structuredClone(op.caption); break;
-      case 'grade': case 'transform': case 'audioFinish': {
+      case 'retime': {
+        for (const { track, clip } of targets(op.clipId, true)) {
+          if (track.kind === 'caption') throw new Error('Retiming requires media, not captions.');
+          const asset = next.assets.find(a => a.id === clip.assetId)!;
+          if (asset.kind === 'image') throw new Error('Retiming requires timed media; trim still images instead.');
+          clip.effects ??= { zoom: [], lut: null, duck: [] };
+          clip.effects.finishing ??= defaultFinishing();
+          clip.effects.finishing.speed = op.speed;
+        }
+        next.schemaVersion = 6;
+        break;
+      }
+      case 'grade': case 'transform': case 'audioFinish': case 'mask': case 'clearMask': {
         const { track, clip } = targets(op.clipId, false)[0];
         const kind = op.type === 'audioFinish' ? 'audio' : 'video';
         if (track.kind !== kind) throw new Error('Finishing requires the matching track kind.');
@@ -132,6 +149,8 @@ export function compileEdl(project: Project, value: unknown): Project {
         const f = clip.effects.finishing ?? defaultFinishing();
         if (op.type === 'grade') Object.assign(f, { brightness: op.brightness, contrast: op.contrast, saturation: op.saturation, balance: structuredClone(op.balance) });
         if (op.type === 'transform') f.transforms = structuredClone(op.keys);
+        if (op.type === 'mask') f.mask = structuredClone(op.mask);
+        if (op.type === 'clearMask') delete f.mask;
         if (op.type === 'audioFinish') Object.assign(f, { denoise: op.denoise, level: op.level, role: op.role, autoDuck: op.autoDuck, gain: op.gain });
         validateFinishing(f, kind, max);
         clip.effects.finishing = f;
@@ -159,6 +178,9 @@ export function summarize(edl: Edl, project: Project): string[] {
       case 'zoom': return `Set ${op.keys.length} zoom keyframes on ${label(op.clipId)}.`;
       case 'lut': return `Apply ${op.preset} 3D LUT to ${label(op.clipId)}.`;
       case 'duck': return `Set ${op.keys.length} ducking gain keyframes on ${label(op.clipId)}.`;
+      case 'mask': return `Set ${op.mask.shape} mask on ${label(op.clipId)} (${Math.round(op.mask.width*100)}% × ${Math.round(op.mask.height*100)}%, feather ${op.mask.feather}).`;
+      case 'clearMask': return `Remove clip mask from ${label(op.clipId)}.`;
+      case 'retime': return `Set ${label(op.clipId)} and linked partner to ${op.speed}×, preserving timeline duration.`;
       case 'grade': return `Grade ${label(op.clipId)}: brightness ${op.brightness}, contrast ${op.contrast}, saturation ${op.saturation}, RGB balance ${op.balance.join('/')}.`;
       case 'transform': return `Set ${op.keys.length} layer transform/opacity keyframes on ${label(op.clipId)}.`;
       case 'audioFinish': return `Finish ${label(op.clipId)} audio: ${op.role}, gain ${op.gain}, denoise ${op.denoise}, level ${op.level}, auto-duck ${op.autoDuck}.`;

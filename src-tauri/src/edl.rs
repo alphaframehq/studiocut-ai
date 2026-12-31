@@ -204,6 +204,20 @@ pub enum Operation {
         clip_id: Uuid,
         keys: Vec<crate::finishing::TransformKey>,
     },
+    Mask {
+        #[serde(alias = "clip_id")]
+        clip_id: Uuid,
+        mask: crate::finishing::ClipMask,
+    },
+    ClearMask {
+        #[serde(alias = "clip_id")]
+        clip_id: Uuid,
+    },
+    Retime {
+        #[serde(alias = "clip_id")]
+        clip_id: Uuid,
+        speed: f64,
+    },
     AudioFinish {
         #[serde(alias = "clip_id")]
         clip_id: Uuid,
@@ -440,9 +454,38 @@ pub fn compile(project: &Project, edl: &Edl) -> Result<Project, String> {
                 let (t, c) = targets(&next, *clip_id, false)?[0];
                 next.tracks[t].clips[c].caption = Some(caption.clone());
             }
+            Operation::Retime { clip_id, speed } => {
+                if !speed.is_finite() || !(0.25..=4.0).contains(speed) {
+                    return Err("Speed must be 0.25–4x".into());
+                }
+                for (t, c) in targets(&next, *clip_id, true)? {
+                    let track = &mut next.tracks[t];
+                    if track.kind == "caption" {
+                        return Err("Retiming requires media, not captions".into());
+                    }
+                    let clip = &mut track.clips[c];
+                    if next
+                        .assets
+                        .iter()
+                        .any(|a| a.id == clip.asset_id && a.kind == "image")
+                    {
+                        return Err(
+                            "Retiming requires timed media; trim still images instead".into()
+                        );
+                    }
+                    clip.effects
+                        .get_or_insert_with(Effects::default)
+                        .finishing
+                        .get_or_insert_with(crate::finishing::Finishing::default)
+                        .speed = *speed;
+                }
+                next.schema_version = 6;
+            }
             Operation::Grade { clip_id, .. }
             | Operation::Transform { clip_id, .. }
-            | Operation::AudioFinish { clip_id, .. } => {
+            | Operation::AudioFinish { clip_id, .. }
+            | Operation::Mask { clip_id, .. }
+            | Operation::ClearMask { clip_id } => {
                 let (t, c) = targets(&next, *clip_id, false)?[0];
                 let kind = if matches!(op, Operation::AudioFinish { .. }) {
                     "audio"
@@ -483,6 +526,8 @@ pub fn compile(project: &Project, edl: &Edl) -> Result<Project, String> {
                         finishing.balance = *balance;
                     }
                     Operation::Transform { keys, .. } => finishing.transforms = keys.clone(),
+                    Operation::Mask { mask, .. } => finishing.mask = Some(mask.clone()),
+                    Operation::ClearMask { .. } => finishing.mask = None,
                     Operation::AudioFinish {
                         denoise,
                         level,

@@ -20,7 +20,7 @@ try {
   assert.deepEqual(project.tracks.map(t => t.clips.length), [1, 1]);
   assert.deepEqual(next.tracks.map(t => t.clips.length), [3, 3]);
   assert.equal(next.tracks[0].clips[1].linkId, next.tracks[1].clips[1].linkId);
-  const history = remember(emptyHistory(), project.tracks);
+  const history = remember(emptyHistory(), project);
   const { project: undone, history: updated } = travel(next, history, 'undo');
   assert.deepEqual(undone.tracks, project.tracks);
   assert.equal(updated.past.length, 0);

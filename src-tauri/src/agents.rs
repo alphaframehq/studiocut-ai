@@ -355,23 +355,38 @@ pub fn qa_validate(project: &Project, edl: &Edl) -> (Vec<Operation>, Vec<QaDrop>
                     check_keys(keys, clip, project, false)
                 }
             }),
+            Operation::Retime { clip_id, speed } => check_clip(project, *clip_id).or_else(|| {
+                let (ti, clip) = find_clip(project, *clip_id)?;
+                if project.tracks[ti].kind == "caption"
+                    || project
+                        .assets
+                        .iter()
+                        .any(|a| a.id == clip.asset_id && a.kind == "image")
+                    || !speed.is_finite()
+                    || !(0.25..=4.0).contains(speed)
+                {
+                    Some("Retiming requires timed media and speed 0.25–4x".into())
+                } else {
+                    None
+                }
+            }),
             Operation::Grade { clip_id, .. }
             | Operation::Transform { clip_id, .. }
-            | Operation::AudioFinish { clip_id, .. } => {
-                check_clip(project, *clip_id).or_else(|| {
-                    let (ti, _) = find_clip(project, *clip_id)?;
-                    let kind = if matches!(op, Operation::AudioFinish { .. }) {
-                        "audio"
-                    } else {
-                        "video"
-                    };
-                    if project.tracks[ti].kind != kind {
-                        Some("Finishing requires matching track kind".into())
-                    } else {
-                        None
-                    }
-                })
-            }
+            | Operation::AudioFinish { clip_id, .. }
+            | Operation::Mask { clip_id, .. }
+            | Operation::ClearMask { clip_id } => check_clip(project, *clip_id).or_else(|| {
+                let (ti, _) = find_clip(project, *clip_id)?;
+                let kind = if matches!(op, Operation::AudioFinish { .. }) {
+                    "audio"
+                } else {
+                    "video"
+                };
+                if project.tracks[ti].kind != kind {
+                    Some("Finishing requires matching track kind".into())
+                } else {
+                    None
+                }
+            }),
             Operation::CaptionStyle { clip_id, .. } => {
                 check_clip(project, *clip_id).or_else(|| {
                     let (ti, _) = find_clip(project, *clip_id)?;

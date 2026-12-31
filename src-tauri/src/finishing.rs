@@ -10,6 +10,43 @@ pub struct TransformKey {
     pub y: f64,
     pub opacity: f64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MaskShape {
+    Rectangle,
+    Ellipse,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClipMask {
+    pub shape: MaskShape,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub feather: f64,
+}
+impl ClipMask {
+    pub fn validate(&self) -> Result<(), String> {
+        let valid = |n: f64, lo: f64, hi: f64| n.is_finite() && n >= lo && n <= hi;
+        if !valid(self.x, 0.0, 1.0)
+            || !valid(self.y, 0.0, 1.0)
+            || !valid(self.width, 0.05, 1.0)
+            || !valid(self.height, 0.05, 1.0)
+            || !valid(self.feather, 0.0, 0.5)
+            || (self.feather > 0.0 && self.feather < 0.001)
+            || self.x - self.width / 2.0 < -1e-9
+            || self.x + self.width / 2.0 > 1.0 + 1e-9
+            || self.y - self.height / 2.0 < -1e-9
+            || self.y + self.height / 2.0 > 1.0 + 1e-9
+        {
+            return Err("Mask must fit inside the canvas; size 5–100%, feather 0–50%.".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Finishing {
@@ -26,6 +63,8 @@ pub struct Finishing {
     #[serde(alias = "auto_duck")]
     pub auto_duck: bool,
     pub gain: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<ClipMask>,
 }
 impl Default for Finishing {
     fn default() -> Self {
@@ -42,6 +81,7 @@ impl Default for Finishing {
             role: "normal".into(),
             auto_duck: false,
             gain: 1.0,
+            mask: None,
         }
     }
 }
@@ -67,7 +107,8 @@ impl Finishing {
                 || self.saturation != d.saturation
                 || self.balance != d.balance
                 || self.cube.is_some()
-                || !self.transforms.is_empty()))
+                || !self.transforms.is_empty()
+                || self.mask.is_some()))
             || (kind != "audio"
                 && (self.denoise
                     || self.level
@@ -88,6 +129,9 @@ impl Finishing {
             {
                 return Err("Invalid transform keyframes".into());
             }
+        }
+        if let Some(mask) = &self.mask {
+            mask.validate()?;
         }
         if let Some(cube) = &self.cube {
             validate_cube(cube)?;

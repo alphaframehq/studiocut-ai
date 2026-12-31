@@ -54,13 +54,18 @@ try {
   const removed = editTimeline(project, { type: 'remove', clipId });
   assert.equal(removed.tracks[0].clips.length, 1);
   assert.equal(removed.tracks[1].clips.length, 1);
-  let history = remember(emptyHistory(), project.tracks);
+  let history = remember(emptyHistory(), project);
   const undo = travel(removed, history, 'undo');
   assert.deepEqual(undo.project.tracks, project.tracks);
   assert.deepEqual(travel(undo.project, undo.history, 'redo').project.tracks, removed.tracks);
-  for (let i = 0; i < 60; i++) history = remember(history, project.tracks);
+  for (let i = 0; i < 60; i++) history = remember(history, project);
   assert.equal(history.past.length, 50);
-  assert.equal(remember(undo.history, project.tracks).future.length, 0);
+  assert.equal(remember(undo.history, project).future.length, 0);
+  const mixed = validateProject({ ...project, revision: project.revision + 1,
+    renderSettings: { trackGains: { [project.tracks[1].id]: -6 }, faceTracks: {} } });
+  const mixUndo = travel(mixed, remember(emptyHistory(), project), 'undo');
+  assert.equal(mixUndo.project.renderSettings, undefined, 'undo restores a legacy project without portable settings');
+  assert.deepEqual(travel(mixUndo.project, mixUndo.history, 'redo').project.renderSettings, mixed.renderSettings);
   fs.writeFileSync(process.argv[3], JSON.stringify(project, null, 2));
   console.log('TypeScript linked editing, validation, history, mute/solo and Rust contract passed.');
 } finally {

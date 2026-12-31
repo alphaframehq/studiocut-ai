@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { defaultFinishing, validateCube, type Finishing } from './finishing';
+import { MaskControls } from './MaskControls';
 import { validateProject } from './project';
 import { useProject } from './store';
 import type { Lut } from './timeline';
@@ -55,6 +56,7 @@ export function FinishingPanel() {
           try { if (!file.name.toLowerCase().endsWith('.cube') || file.size > 262144) throw new Error('Choose a .cube file of at most 256 KB.'); const cube = await file.text(); validateCube(cube); if (isTauri()) await invoke('lut_validate', { text: cube }); await apply({ cube }); } catch (e) { setError(String(e)); }
           e.target.value = '';
         }} /></label>
+        <MaskControls key={`${clip.id}:${JSON.stringify(f.mask??null)}`} mask={f.mask} onApply={mask=>void apply({mask})} />
         <details><summary>Transform / opacity keyframes ({f.transforms.length})</summary><p className="finish-note">Source-frame keys interpolate linearly. X/Y are canvas fractions; 0 is centered.</p>
           {f.transforms.map((key, i) => <div className="keyframe-row" key={`${clip.id}-${key.frame}`}><strong>Frame {key.frame}</strong>{(['scale', 'x', 'y', 'opacity'] as const).map(name => <label key={`${name}-${key[name]}`}>{name}<input aria-label={`${name} at frame ${key.frame}`} type="number" step={.05} defaultValue={key[name]} onBlur={e => { const transforms = structuredClone(f.transforms); transforms[i][name] = Number(e.target.value); if (transforms[i][name] !== key[name]) void apply({ transforms }); }} /></label>)}<button onClick={() => void apply({ transforms: f.transforms.filter((_, index) => index !== i) })}>Remove key {key.frame}</button></div>)}
           <button onClick={() => { const sourceFrame = clip.sourceIn + (frame - clip.start) * f.speed; if (frame < clip.start || frame >= clip.start + clip.duration || !Number.isInteger(sourceFrame)) { setError('Place the playhead inside the clip at a whole source frame.'); return; } if (f.transforms.some(k => k.frame === sourceFrame)) return; void apply({ transforms: [...f.transforms, { frame: sourceFrame, scale: 1, x: 0, y: 0, opacity: 1 }].sort((a, b) => a.frame - b.frame) }); }}>Add key at playhead</button>

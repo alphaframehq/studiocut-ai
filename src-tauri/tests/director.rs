@@ -250,6 +250,28 @@ fn edl_golden_contracts_and_typescript_parity() {
             ],
             false,
         ),
+        (vec![json!({"type":"retime","clipId":id,"speed":0.5})], true),
+        (
+            vec![json!({"type":"retime","clipId":id,"speed":4.0})],
+            false,
+        ),
+        (
+            vec![json!({"type":"retime","clipId":audio,"speed":0.0})],
+            false,
+        ),
+        (
+            vec![
+                json!({"type":"mask","clipId":id,"mask":{"shape":"ellipse","x":0.5,"y":0.5,"width":0.6,"height":0.4,"feather":0.2}}),
+            ],
+            true,
+        ),
+        (vec![json!({"type":"clearMask","clipId":id})], true),
+        (
+            vec![
+                json!({"type":"mask","clipId":id,"mask":{"shape":"rectangle","x":0.9,"y":0.5,"width":0.6,"height":0.4,"feather":0.2}}),
+            ],
+            false,
+        ),
         (vec![json!({"type":"execute","command":"shell"})], false),
     ];
     let mut exported = Vec::new();

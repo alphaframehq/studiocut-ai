@@ -876,3 +876,168 @@ fn long_form_export_preserves_picture_and_audio_across_bounded_ranges() {
         }
     }
 }
+
+#[test]
+fn clip_masks_render_feathered_alpha_in_layer_order_and_roundtrip() {
+    use studiocut_ai::finishing::{ClipMask, MaskShape};
+    let root = tempfile::tempdir().unwrap();
+    let mut project = create_project("Mask layers".into(), 1920, 1080, 30).unwrap();
+    project.schema_version = 6;
+    for color in ["red", "blue"] {
+        let source = root.path().join(format!("{color}.mp4"));
+        assert!(Command::new(ffmpeg_path())
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={color}:s=64x36:r=30:d=0.2"),
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success());
+        let asset = import_media(&root.path().join("cache"), &source).unwrap();
+        project.tracks.push(Track {
+            id: Uuid::new_v4(),
+            name: color.into(),
+            kind: "video".into(),
+            muted: false,
+            solo: false,
+            locked: false,
+            clips: vec![Clip {
+                id: Uuid::new_v4(),
+                asset_id: asset.id,
+                link_id: None,
+                start: 0,
+                source_in: 0,
+                duration: 3,
+                caption: None,
+                effects: None,
+            }],
+        });
+        project.assets.push(asset);
+    }
+    let old = serde_json::to_value(Finishing::default()).unwrap();
+    assert!(old.get("mask").is_none());
+    assert!(serde_json::from_value::<Finishing>(old)
+        .unwrap()
+        .mask
+        .is_none());
+    let mask = ClipMask {
+        shape: MaskShape::Rectangle,
+        x: 0.5,
+        y: 0.5,
+        width: 0.6,
+        height: 0.6,
+        feather: 0.5,
+    };
+    let finishing = Finishing {
+        mask: Some(mask.clone()),
+        transforms: vec![TransformKey {
+            frame: 0,
+            scale: 1.0,
+            x: 0.0,
+            y: 0.0,
+            opacity: 0.8,
+        }],
+        ..Default::default()
+    };
+    assert!(finishing.validate("audio", 30).is_err());
+    let mut invalid = mask.clone();
+    invalid.x = 0.1;
+    assert!(invalid.validate().is_err());
+    invalid = mask.clone();
+    invalid.feather = f64::NAN;
+    assert!(invalid.validate().is_err());
+    // Apply through the same revision/history boundary used by the inspector.
+    let mut history = studiocut_ai::timeline::History::default();
+    let mut tracks = project.tracks.clone();
+    tracks[0].clips[0].effects = Some(Effects {
+        finishing: Some(finishing),
+        ..Default::default()
+    });
+    let next = history.apply(&project, tracks, project.revision).unwrap();
+    let undo = history.travel(&next, true).unwrap();
+    assert!(undo.tracks[0].clips[0].effects.is_none());
+    let mut project = history.travel(&undo, false).unwrap();
+    assert_eq!(project.tracks, next.tracks);
+    let project_file = root.path().join("mask.studiocut");
+    studiocut_ai::save_project(&project, &project_file).unwrap();
+    assert_eq!(studiocut_ai::load_project(&project_file).unwrap(), project);
+
+    let manager = ExportManager::default();
+    for (shape, filename) in [
+        (MaskShape::Rectangle, "rectangle.mp4"),
+        (MaskShape::Ellipse, "ellipse.mp4"),
+    ] {
+        project.tracks[0].clips[0]
+            .effects
+            .as_mut()
+            .unwrap()
+            .finishing
+            .as_mut()
+            .unwrap()
+            .mask
+            .as_mut()
+            .unwrap()
+            .shape = shape;
+        let graph = compile(&project, &settings()).unwrap();
+        assert!(graph.graph.contains("255*(") && graph.graph.contains("clip((1-("));
+        let path = root.path().join(filename);
+        let id = manager
+            .start(project.clone(), path.clone(), settings())
+            .unwrap()
+            .id;
+        let result = wait(&manager, id);
+        assert_eq!(result.state, "completed", "{result:?}");
+        let frame = Command::new(ffmpeg_path())
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args([
+                "-an",
+                "-vf",
+                "scale=200:200",
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(frame.status.success(), "{:?}", frame.stderr);
+        assert_eq!(frame.stdout.len(), 200 * 200 * 3);
+        let pixel = |x: usize, y: usize| &frame.stdout[(y * 200 + x) * 3..(y * 200 + x) * 3 + 3];
+        let center = pixel(100, 100);
+        let outside = pixel(10, 100);
+        let edge = pixel(55, 100);
+        let corner = pixel(54, 54);
+        assert!(
+            center[0] > 180 && center[2] > 30 && center[2] < 80,
+            "center {center:?}"
+        ); // opacity 0.8
+        assert!(outside[0] < 25 && outside[2] > 220, "outside {outside:?}");
+        assert!(
+            edge[0] > 65 && edge[0] < 145 && edge[2] > 105 && edge[2] < 205,
+            "feather {edge:?}"
+        );
+        match shape {
+            MaskShape::Rectangle => assert!(corner[0] > 25, "rectangle corner {corner:?}"),
+            MaskShape::Ellipse => assert!(
+                corner[0] < 25 && corner[2] > 220,
+                "ellipse corner {corner:?}"
+            ),
+        }
+    }
+}

@@ -16,7 +16,7 @@ try {
   const {project,cases}=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
   let passed=0;
   for (const test of cases) {
-    if(test.valid) { const next=compileEdl(project,test.edl);assert.equal(next.revision,project.revision+1);assert.equal(next.schemaVersion,test.edl.operations.some(op=>["grade","transform","audioFinish"].includes(op.type))?6:5);const undo=travel(next,remember(emptyHistory(),project.tracks),'undo');assert.deepEqual(undo.project.tracks,project.tracks);assert.deepEqual(travel(undo.project,undo.history,'redo').project.tracks,next.tracks); }
+    if(test.valid) { const next=compileEdl(project,test.edl);assert.equal(next.revision,project.revision+1);assert.equal(next.schemaVersion,test.edl.operations.some(op=>["grade","transform","audioFinish","retime","mask","clearMask"].includes(op.type))?6:5);const undo=travel(next,remember(emptyHistory(),project),'undo');assert.deepEqual(undo.project.tracks,project.tracks);assert.deepEqual(travel(undo.project,undo.history,'redo').project.tracks,next.tracks); }
     else assert.throws(()=>compileEdl(project,test.edl),JSON.stringify(test.edl));
     passed++;
   }
