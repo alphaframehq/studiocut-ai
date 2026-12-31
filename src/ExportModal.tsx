@@ -38,6 +38,8 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
     [fill, setFill] = useState('fit'),
     [preset, setPreset] = useState<string>('youtube');
   const [useProxy, setUseProxy] = useState(getExportUseProxy);
+  const master = encoder === 'prores_ks';
+  const masterError = master && (container !== 'mov' || useProxy);
   // Face tracks for cover export: clips in this project with a saved
   // face-tracked plan (Analysis §07) whose target matches the export
   // aspect. Only built for cover exports; fit exports and clips
@@ -73,6 +75,18 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
     setFps(fps);
     setHeight(format === 'vertical' ? 1920 : height === 2160 ? 2160 : 1080);
   }
+  function changeContainer(next: string) {
+    setContainer(next);
+    setOutput(path=>path.replace(/\.(mp4|mov)$/i,'.'+next));
+    if(next!=='mov'&&master) { setEncoder(getEncoderPreference()); setPreset('custom'); }
+  }
+  function selectMaster() {
+    matchCanvas();
+    changeContainer('mov');
+    setEncoder('prores_ks');
+    setUseProxy(false);
+    setPreset('master');
+  }
   async function choose() {
     setPending(true);
     setError('');
@@ -94,9 +108,11 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
           disabled={!project || busy || !!recovery}
           onClick={() => {
             setError('');
-            setEncoder(getEncoderPreference());
-            setUseProxy(getExportUseProxy());
-            if (!active(job)) matchCanvas();
+            if (!active(job)) {
+              setEncoder(getEncoderPreference());
+              setUseProxy(getExportUseProxy());
+              matchCanvas();
+            }
             useProject.setState({ playing: false });
             dialog.current?.showModal();
           }}
@@ -141,7 +157,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!project || !isTauri() || !hasClips || preflight?.error || pending || active(job)) return;
+            if (!project || !isTauri() || !hasClips || preflight?.error || masterError || pending || active(job)) return;
             if (!output.toLowerCase().endsWith('.' + container)) {
               setError('Choose a file ending in .' + container);
               return;
@@ -202,6 +218,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
               >
                 My style
               </button>
+              <button className={`button secondary${master ? ' preset-on' : ''}`} type="button" aria-pressed={master} onClick={selectMaster}>Master · ProRes 422 MOV</button>
               {presets.map((p) => (
                 <button
                   key={p.id}
@@ -209,6 +226,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
                   className={`button secondary${preset === p.id ? ' preset-on' : ''}`}
                   aria-pressed={preset === p.id}
                   onClick={() => {
+                    if (master) { changeContainer('mp4'); setEncoder(getEncoderPreference()); }
                     setPreset(p.id);
                     setAspect(p.aspect);
                     setHeight(p.height);
@@ -252,10 +270,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
                 Container
                 <select
                   value={container}
-                  onChange={(e) => {
-                    setContainer(e.target.value);
-                    setOutput((path) => path.replace(/\.(mp4|mov)$/i, '.' + e.target.value));
-                  }}
+                  onChange={(e) => changeContainer(e.target.value)}
                 >
                   <option value="mp4">MP4</option>
                   <option value="mov">MOV</option>
@@ -288,26 +303,33 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
             </div>
             <label>
               Encoder
-              <select value={encoder} onChange={(e) => setEncoder(e.target.value)}>
+              <select value={encoder} onChange={(e) => {
+                setEncoder(e.target.value);
+                if (e.target.value==='prores_ks') {changeContainer('mov');setUseProxy(false);setPreset('master');}
+                else if (master) setPreset('custom');
+              }}>
                 <option value="auto">Auto · probe hardware, then CPU</option>
                 <option value="libx264">libx264 · CPU</option>
                 <option value="h264_nvenc">NVIDIA · H.264</option>
                 <option value="hevc_videotoolbox">Apple VideoToolbox · HEVC</option>
                 <option value="h264_amf">AMD AMF · H.264</option>
                 <option value="h264_qsv">Intel Quick Sync · H.264</option>
+                <option value="prores_ks">ProRes 422 Standard · 24-bit PCM (MOV)</option>
               </select>
             </label>
             <small>
-              Each hardware candidate runs a real encode probe. If unavailable, libx264 CPU fallback is disclosed
-              below.{' '}
+              {master ? 'The selected FFmpeg must pass a real ProRes / PCM MOV probe at this resolution and frame rate; no codec fallback is used. ' : 'Each hardware candidate runs a real encode probe. If unavailable, libx264 CPU fallback is disclosed below. '}
               {fill === 'cover'
                 ? `Cover fills the frame edge to edge; the sides or top and bottom are cropped. ${faceTrackCount > 0 ? `The crop follows the tracked face in ${faceTrackCount} clip${faceTrackCount === 1 ? '' : 's'} with a saved face-tracked plan; other clips stay centred.` : 'Plan a face-tracked reframe in Analysis §07 to make the crop follow a face; otherwise it stays centred.'}`
                 : 'Fit keeps the whole frame; bars fill the unused space.'}
             </small>
+            {master && <p className="finish-warning" role="status">Mezzanine delivery: ProRes 422 Standard (10-bit 4:2:2 encoding) + stereo 48 kHz 24-bit PCM. The current 8-bit compositing pipeline is unchanged; this is not HDR, RAW preservation or color-managed mastering. Use original media and allow substantial free disk space.</p>}
+            {masterError && <p className="finish-warning" role="alert">Master export requires MOV and original media.</p>}
             <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12 }}>
               <input
                 type="checkbox"
                 checked={useProxy}
+                disabled={master}
                 onChange={(e) => {
                   const next = e.target.checked;
                   setUseProxy(next);
@@ -341,7 +363,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
               <button
                 className="button primary"
                 type="submit"
-                disabled={!isTauri() || !hasClips || !!preflight?.error || !output.trim()}
+                disabled={!isTauri() || !hasClips || !!preflight?.error || masterError || !output.trim()}
               >
                 Start export
               </button>

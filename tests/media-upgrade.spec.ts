@@ -147,3 +147,27 @@ test('rectangle and ellipse clip masks feather real pixels, validate bounds and 
   await open(page,saved);
   await expect(page.locator('.picture-layer').last().locator('.picture-crop')).toHaveCSS('mask-image',/radial-gradient/);
 });
+
+test('ProRes master preset locks original MOV delivery and discloses actual precision', async ({page}) => {
+  await open(page,project([imageAsset(2,'still.png',100)],[track(3,'Picture',[clip(4,2)])]));
+  await page.getByRole('button',{name:'Export',exact:true}).click();
+  await page.getByLabel('Absolute output path').fill('/new-cut.mp4');
+  await page.getByLabel('Render from 540p proxy files when available').check();
+  await page.getByRole('button',{name:'Master · ProRes 422 MOV',exact:true}).click();
+  await expect(page.getByLabel('Container')).toHaveValue('mov');
+  await expect(page.getByLabel('Encoder')).toHaveValue('prores_ks');
+  await expect(page.getByLabel('Absolute output path')).toHaveValue('/new-cut.mov');
+  await expect(page.getByLabel('Render from 540p proxy files when available')).not.toBeChecked();
+  await expect(page.getByLabel('Render from 540p proxy files when available')).toBeDisabled();
+  await expect(page.getByText('The current 8-bit compositing pipeline is unchanged',{exact:false})).toBeVisible();
+  await expect(page.getByText('no codec fallback is used',{exact:false})).toBeVisible();
+  await page.getByLabel('Container').selectOption('mp4');
+  await expect(page.getByLabel('Encoder')).not.toHaveValue('prores_ks');
+  await expect(page.getByLabel('Absolute output path')).toHaveValue('/new-cut.mp4');
+  await expect(page.getByLabel('Render from 540p proxy files when available')).toBeEnabled();
+  await page.getByLabel('Encoder').selectOption('prores_ks');
+  await expect(page.getByLabel('Container')).toHaveValue('mov');
+  await page.getByRole('button',{name:'YouTube · 16:9',exact:true}).click();
+  await expect(page.getByLabel('Container')).toHaveValue('mp4');
+  await expect(page.getByLabel('Encoder')).not.toHaveValue('prores_ks');
+});

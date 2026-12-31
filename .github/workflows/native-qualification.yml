@@ -1,0 +1,59 @@
+# A separate native WebView2 qualification. Runs for app or harness changes
+# only on the upgrade branch, or by explicit dispatch.
+# No production settings, signing keys, or license files are used.
+name: Native WebView2 qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [upgrade/ai-editing-os]
+    paths:
+      - '.github/workflows/native-qualification.yml'
+      - 'scripts/qa/native-webview.mjs'
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'package-lock.json'
+      - 'package.json'
+
+permissions:
+  contents: read
+
+jobs:
+  native-webview:
+    name: Native Windows debug WebView2 journey
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Download and verify bundled FFmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
+          Invoke-WebRequest -Uri 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-31-12-43/ffmpeg-N-131233-gbb18a56c46-win64-gpl.zip' -OutFile "$env:RUNNER_TEMP/ffmpeg-win64-gpl.zip"
+          if ((Get-FileHash "$env:RUNNER_TEMP/ffmpeg-win64-gpl.zip" -Algorithm SHA256).Hash -ne "22992c7e8dc7562ca1e8997ec17be73a4b912dac186246b7f0879ec8d397cf8e") { throw "FFmpeg sidecar SHA-256 mismatch" }
+          Expand-Archive -Path "$env:RUNNER_TEMP/ffmpeg-win64-gpl.zip" -DestinationPath "$env:RUNNER_TEMP/native-ffmpeg" -Force
+          Copy-Item "$env:RUNNER_TEMP/native-ffmpeg/*/bin/ffmpeg.exe" 'src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe'
+          Copy-Item "$env:RUNNER_TEMP/native-ffmpeg/*/bin/ffprobe.exe" 'src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe'
+      - run: npm ci
+      - name: Build native debug app with packaged web assets
+        run: npx tauri build --debug --no-bundle
+      - name: Exercise real WebView2 UI and IPC
+        env:
+          STUDIOCUT_NATIVE_QA: '1'
+          FFMPEG_PATH: ${{ github.workspace }}/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe
+          FFPROBE_PATH: ${{ github.workspace }}/src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe
+        run: node scripts/qa/native-webview.mjs
+        timeout-minutes: 12
+      - name: Upload native qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-webview-qualification
+          path: native-qualification/
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { useProject } from './store';
-import { audible } from './timeline';
+import { native, useProject } from './store';
+import { activeJob, publishJob, useJobs } from './jobRegistry';
+import { audible, newId } from './timeline';
 import { getEncoderPreference } from './preferences';
 
 type ProxyStatus = {
@@ -40,37 +41,46 @@ export function ProxyToggle() {
   const active = project?.tracks.filter(t => t.kind === 'video' && audible(t, project.tracks)).flatMap(t => t.clips.filter(c => c.start <= frame && c.start + c.duration > frame))[0];
   const asset = project?.assets.find(a => a.id === active?.assetId);
   const assetId = asset?.id;
+  const latestAsset = useRef(assetId);latestAsset.current=assetId;
+  const activeProxyJob = useJobs(s=>Object.values(s.records).some(job=>job.id.startsWith(`proxy:${assetId}:`)&&activeJob(job)));
 
   const refresh = useCallback(async () => {
-    if (!assetId) { setStatus(null); return; }
+    if (!assetId || !native) { setStatus(null); return; }
     try {
-      setStatus(await invoke<ProxyStatus>('proxy_status', { id: assetId }));
-    } catch (e) { setError(String(e)); }
+      const found=await invoke<ProxyStatus>('proxy_status', { id: assetId });
+      if(latestAsset.current===assetId)setStatus(found);
+    } catch (e) { if(latestAsset.current===assetId)setError(String(e)); }
   }, [assetId]);
 
   useEffect(() => {
-    setError('');
+    setError('');setStatus(null);
     if (assetId) setUseProxy(isProxyPreferred(assetId));
     void refresh();
   }, [assetId, refresh]);
 
-  const generate = async () => {
-    if (!assetId) return;
-    setBusy(true);
-    setError('');
+  // Native generation clones and verifies the source asset before work; it writes only the proxy cache.
+  // Registry completion is independent of this panel's lifetime or the project remaining open.
+  const runProxy = async (deleting=false) => {
+    if (!native || !assetId || !asset || !project || busy || Object.values(useJobs.getState().records).some(job=>job.id.startsWith(`proxy:${assetId}:`)&&activeJob(job))) return;
+    const job={id:`proxy:${assetId}:${newId()}`,projectId:project.id,label:deleting?'Delete proxy':'Generate 540p proxy',mutatesProject:false};
+    setBusy(true);setError('');
+    publishJob({...job,status:'running',detail:asset.name});
     try {
-      setStatus(await invoke<ProxyStatus>('generate_proxy', { id: assetId, preference: getEncoderPreference() }));
-    } catch (e) { setError(String(e)); } finally { setBusy(false); }
-  };
-  const remove = async () => {
-    if (!assetId) return;
-    setBusy(true);
-    setError('');
-    try {
-      setStatus(await invoke<ProxyStatus>('delete_proxy', { id: assetId }));
-      setUseProxy(false);
-      localStorage.removeItem(preferenceKey(assetId));
-    } catch (e) { setError(String(e)); } finally { setBusy(false); }
+      const next=await invoke<ProxyStatus>(deleting?'delete_proxy':'generate_proxy',deleting?{id:assetId}:{id:assetId,preference:getEncoderPreference()});
+      if(latestAsset.current===assetId)setStatus(next);
+      const ok=deleting?next.state==='missing':next.state==='ready';
+      if(ok){
+        publishJob({...job,status:'succeeded',detail:`${asset.name} · ${deleting?'cache removed':`proxy ready${next.encoder?` · ${next.encoder}`:''}`}`});
+        if(deleting){if(latestAsset.current===assetId)setUseProxy(false);localStorage.removeItem(preferenceKey(assetId));}
+      }else{
+        const reason=next.error||`Native cache operation returned ${next.state}; readiness not confirmed.`;
+        publishJob({...job,status:next.state==='failed'?'failed':'unknown',detail:`${asset.name} · ${reason}`});
+        if(latestAsset.current===assetId)setError(reason);
+      }
+    }catch(e){
+      publishJob({...job,status:'failed',detail:`${asset.name} · ${String(e)}`});
+      if(latestAsset.current===assetId)setError(String(e));
+    }finally{setBusy(false);}
   };
   const togglePreference = () => {
     if (!assetId) return;
@@ -86,6 +96,7 @@ export function ProxyToggle() {
     <p className="finish-note">
       Proxies are low-resolution copies for smoother preview. Originals are never modified. Export uses the original media unless the proxy option is enabled in the export settings.
     </p>
+    {!native && <p className="finish-note">Proxy generation requires the desktop application.</p>}
     {!asset
       ? <p className="finish-note">Place the playhead over a video clip to manage its proxy.</p>
       : <>
@@ -96,11 +107,11 @@ export function ProxyToggle() {
           : 'no proxy yet'}</p>
         {error && <p className="error" role="alert">{error}</p>}
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className="button secondary" onClick={() => void generate()} disabled={busy || status?.state === 'generating' || status?.state === 'ready'}>
-            {busy ? 'Generating…' : status?.state === 'ready' ? 'Proxy ready' : 'Generate 540p proxy'}
+          <button className="button secondary" onClick={() => void runProxy()} disabled={!native || busy || activeProxyJob || status?.state === 'generating' || status?.state === 'ready'}>
+            {busy || activeProxyJob ? 'Generating…' : status?.state === 'ready' ? 'Proxy ready' : 'Generate 540p proxy'}
           </button>
-          {status?.state === 'ready' && <button className="button secondary" onClick={() => void remove()} disabled={busy}>Delete proxy</button>}
-          <button className="button secondary" onClick={() => void refresh()} disabled={busy}>Refresh status</button>
+          {status?.state === 'ready' && <button className="button secondary" onClick={() => void runProxy(true)} disabled={!native || busy || activeProxyJob}>Delete proxy</button>}
+          <button className="button secondary" onClick={() => void refresh()} disabled={!native || busy}>Refresh status</button>
         </div>
         {status?.state === 'ready' && <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, marginTop: 10 }}>
           <input type="checkbox" checked={useProxy} onChange={togglePreference} />

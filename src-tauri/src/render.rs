@@ -289,6 +289,67 @@ impl ExportManager {
         let duration =
             ranges.last().ok_or("Empty render plan")?.end as f64 / project.settings.fps as f64;
         let segmented = ranges.len() > 1;
+        // Probe before spending time/disk on segment intermediates. A master
+        // request is a codec contract, never a request for hardware fallback.
+        let encoder = if settings.is_master() {
+            self.update(id, |s| {
+                s.disclosure =
+                    "Probing ProRes 422 Standard and 24-bit PCM in MOV at the selected canvas."
+                        .into()
+            });
+            probe_master(root, settings, cancel)?;
+            "prores_ks".to_owned()
+        } else {
+            let candidates: Vec<&str> = if settings.encoder == "auto" {
+                vec![
+                    "h264_nvenc",
+                    "hevc_videotoolbox",
+                    "h264_amf",
+                    "h264_qsv",
+                    "libx264",
+                ]
+            } else if settings.encoder == "libx264" {
+                vec!["libx264"]
+            } else {
+                vec![settings.encoder.as_str(), "libx264"]
+            };
+            let mut selected = None;
+            for candidate in candidates {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("Export cancelled".into());
+                }
+                let mut command = Command::new(ffmpeg_path());
+                command.current_dir(root).args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=1920x1080:r=30",
+                    "-frames:v",
+                    "1",
+                    "-an",
+                    "-c:v",
+                    candidate,
+                    "-threads",
+                    "2",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "null",
+                    "-",
+                ]);
+                if bounded_command(command, cancel, Duration::from_secs(15), 32768).is_ok() {
+                    selected = Some(candidate.to_string());
+                    break;
+                }
+            }
+            selected.ok_or(
+                "No working encoder, including libx264. Install a compatible FFmpeg build.",
+            )?
+        };
         let (inputs, proxy_clips, total_clips) = if segmented {
             self.update(id, |s| {
                 s.state = "rendering".into();
@@ -305,54 +366,6 @@ impl ExportManager {
             fs::write(root.join("graph.txt"), &compiled.graph).map_err(|e| e.to_string())?;
             (compiled.inputs, compiled.proxy_clips, compiled.total_clips)
         };
-        let candidates: Vec<&str> = if settings.encoder == "auto" {
-            vec![
-                "h264_nvenc",
-                "hevc_videotoolbox",
-                "h264_amf",
-                "h264_qsv",
-                "libx264",
-            ]
-        } else if settings.encoder == "libx264" {
-            vec!["libx264"]
-        } else {
-            vec![settings.encoder.as_str(), "libx264"]
-        };
-        let mut selected = None;
-        for candidate in candidates {
-            if cancel.load(Ordering::SeqCst) {
-                return Err("Export cancelled".into());
-            }
-            let mut command = Command::new(ffmpeg_path());
-            command.current_dir(root).args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=1920x1080:r=30",
-                "-frames:v",
-                "1",
-                "-an",
-                "-c:v",
-                candidate,
-                "-threads",
-                "2",
-                "-pix_fmt",
-                "yuv420p",
-                "-f",
-                "null",
-                "-",
-            ]);
-            if bounded_command(command, cancel, Duration::from_secs(15), 32768).is_ok() {
-                selected = Some(candidate.to_string());
-                break;
-            }
-        }
-        let encoder = selected
-            .ok_or("No working encoder, including libx264. Install a compatible FFmpeg build.")?;
         let proxy_note = if settings.use_proxy {
             if proxy_clips > 0 {
                 format!(
@@ -368,7 +381,9 @@ impl ExportManager {
         self.update(id, |s| {
             s.encoder = Some(encoder.clone());
             s.state = "rendering".into();
-            s.disclosure = if encoder == "libx264" && settings.encoder != "libx264" {
+            s.disclosure = if settings.is_master() {
+                "ProRes 422 Standard MOV · 10-bit 4:2:2 codec · stereo 48 kHz 24-bit PCM. The existing 8-bit compositing pipeline remains unchanged; not HDR or a color-managed master.".into()
+            } else if encoder == "libx264" && settings.encoder != "libx264" {
                 format!("Hardware encoder unavailable. Export is using libx264 CPU fallback.{proxy_note}")
             } else {
                 format!("Export encoder: {encoder}.{proxy_note}")
@@ -397,9 +412,22 @@ impl ExportManager {
             .args(&inputs)
             .args(filter_complex)
             .args([
-                "-map", "[vout]", "-map", "[aout]", "-c:v", &encoder, "-threads", "2", "-pix_fmt",
-                "yuv420p",
+                "-map",
+                "[vout]",
+                "-map",
+                "[aout]",
+                "-c:v",
+                &encoder,
+                "-threads",
+                "2",
+                "-pix_fmt",
+                settings.output_pixel_format(),
             ]);
+        if settings.is_master() {
+            command.args(["-profile:v", "2", "-c:a", "pcm_s24le"]);
+        } else {
+            command.args(["-c:a", "aac", "-b:a", "192k"]);
+        }
         if encoder == "libx264" {
             command.args(["-preset", "veryfast", "-crf", "20"]);
         }
@@ -408,10 +436,6 @@ impl ExportManager {
         }
         command
             .args([
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
                 "-ar",
                 "48000",
                 "-ac",
@@ -720,6 +744,61 @@ impl ExportManager {
         Ok(())
     }
 }
+/// Encode and probe a real MOV at the requested canvas, with the exact
+/// master codec settings. The destination's temp directory must accept the
+/// file. No proxy, hardware substitution or H.264 fallback is permitted.
+fn probe_master(root: &Path, settings: &ExportSettings, cancel: &AtomicBool) -> Result<(), String> {
+    let path = root.join("master-probe.mov");
+    let mut cmd = Command::new(ffmpeg_path());
+    cmd.current_dir(root)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-n",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!(
+                "color=c=black:s={}x{}:r={}:d=0.2",
+                settings.width(),
+                settings.height,
+                settings.fps
+            ),
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=0.2",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "2",
+            "-threads",
+            "2",
+            "-pix_fmt",
+            "yuv422p10le",
+            "-c:a",
+            "pcm_s24le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-t",
+            "0.2",
+        ])
+        .arg(&path);
+    bounded_command(cmd,cancel,Duration::from_secs(45),32768)
+        .and_then(|_|validate_output(&path,settings,0.2,cancel))
+        .map_err(|e|format!("ProRes 422 / PCM master probe failed. A compatible FFmpeg build and sufficient destination resources are required; no fallback was used. {e}"))?;
+    fs::remove_file(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Verify the intermediate before assembly. FFV1 contributes one picture per
 /// packet and 32-bit stereo PCM contributes precisely eight bytes per sample.
 /// Reject a short or long range rather than synthesising missing frames/sound.
@@ -949,18 +1028,57 @@ pub fn validate_output(
         .and_then(|s| s.split_once('/'))
         .and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?))
         .ok_or("Export frame rate missing")?;
+    if settings.is_master() {
+        // Unlike AAC delivery, PCM has no encoder priming/padding. Check
+        // the actual sample clock, and require exact frame count whenever
+        // the requested duration is an integer number of output frames.
+        let samples = audio["duration_ts"]
+            .as_i64()
+            .ok_or("Master PCM sample count missing")?;
+        let expected_samples = (duration * 48_000.0).round() as i64;
+        if audio["time_base"] != "1/48000" || samples.abs_diff(expected_samples) > 1 {
+            return Err(format!(
+                "Master PCM duration mismatch: {samples}/{expected_samples} samples"
+            ));
+        }
+        let expected_frames = duration * settings.fps as f64;
+        let frames = video["nb_frames"]
+            .as_str()
+            .and_then(|n| n.parse::<u64>().ok())
+            .ok_or("Master picture frame count missing")?;
+        let tolerance = if (expected_frames - expected_frames.round()).abs() < 1e-6 {
+            1e-6
+        } else {
+            1.0
+        };
+        if (frames as f64 - expected_frames).abs() > tolerance {
+            return Err(format!(
+                "Master picture frame count mismatch: {frames}/{expected_frames}"
+            ));
+        }
+    }
+    let codec_ok = if settings.is_master() {
+        video["codec_name"] == "prores"
+            && video["codec_tag_string"] == "apcn"
+            && video["pix_fmt"] == settings.output_pixel_format()
+            && audio["codec_name"] == "pcm_s24le"
+            && audio["bits_per_sample"] == 24
+            && audio["channels"] == 2
+    } else {
+        [Some("h264"), Some("hevc")].contains(&video["codec_name"].as_str())
+            && audio["codec_name"] == "aac"
+    };
     if video["width"] != settings.width()
         || video["height"] != settings.height
         || !frame_rate.is_finite()
         || (frame_rate - settings.fps as f64).abs() > 0.01
-        || audio["codec_name"] != "aac"
+        || !codec_ok
         || audio["sample_rate"] != "48000"
         || !seconds.is_finite()
         || (seconds - duration).abs() > 0.15
-        || ![Some("h264"), Some("hevc")].contains(&video["codec_name"].as_str())
     {
         return Err(
-            "FFprobe validation failed: resolution, codec, audio, FPS or duration mismatch".into(),
+            "FFprobe validation failed: resolution, codec/profile/pixel format, audio, FPS or duration mismatch".into(),
         );
     }
     Ok(())

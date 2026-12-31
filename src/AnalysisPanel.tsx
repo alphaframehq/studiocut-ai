@@ -3,7 +3,8 @@ import { Fragment, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { native, useProject } from './store';
 import { getCachedTranscriptionModels, getStyleDna, getTranscriptionModel, getWhisperBinary, getWhisperModel, setCachedTranscriptionModels, setTranscriptionModel, setWhisperBinary, setWhisperModel, type ListedModel } from './preferences';
-import type { CaptionPreset } from './timeline';
+import { newId, type CaptionPreset } from './timeline';
+import { publishJob } from './jobRegistry';
 import type { Cut, ReframePlan, RoughCut, Scene, SceneCut, Transcript } from './analysis';
 
 type Preview = { thumbnail: number[] | null; peaks: number[] | null };
@@ -14,6 +15,8 @@ type Result = { projectId: string; revision: number; clipId: string; cuts?: Cut[
 type CutResult = { projectId: string; revision: number; cuts: Cut[] };
 type DiarizationResult = { method: string; confidence: number; turns: { speaker: string | null; start: number; end: number; wordCount: number; confidence: number }[]; note: string };
 type BeatResult = { method: string; bpm: number | null; confidence: number; tempoStability: number; beats: number[]; note: string };
+const analysisLabels = {silence:'Detect silence',transcribe:'Transcribe selected audio',status:'Check transcription installation',scenes:'Detect scenes',fillers:'Find filler words',energy:'Measure energy and pacing',rough:'Prepare rough-cut proposal',speakers:'Detect speaker turns',beats:'Detect beats',reframe:'Plan centre reframe','motion-reframe':'Plan motion reframe','face-reframe':'Track faces and save reframe'} as const;
+
 export function AnalysisPanel() {
   const { project, selected, busy, applyAnalysis, seek, frame } = useProject();
   const [threshold, setThreshold] = useState(-38);
@@ -118,22 +121,26 @@ export function AnalysisPanel() {
     setFailure(''); setStatus(kind === 'silence' ? 'Analyzing 50 ms RMS windows…' : kind === 'status' ? 'Checking local installation…' : kind === 'scenes' ? 'Detecting scenes (heuristic)…' : kind === 'fillers' ? 'Finding filler words…' : kind === 'energy' ? 'Reading waveform peaks…' : kind === 'rough' ? 'Combining your analysis results…' : 'Transcribing selected audio…');
     useProject.setState({ busy: true, playing: false });
     const snapshot = { projectId: project.id, revision: project.revision, clipId: selected };
+    const job = {id:`analysis:${newId()}`, projectId:project.id,label:analysisLabels[kind],mutatesProject:true};
+    let outcome = '';
+    const reportStatus = (message: string) => {outcome=message;setStatus(message);};
+    publishJob({...job,status:'running',detail:asset?.name ?? 'Checking local configuration'});
     try {
       if (kind === 'status') {
-        setStatus(await invoke<string>('transcription_status', { binary, model: localModel }));
+        reportStatus(await invoke<string>('transcription_status', { binary, model: localModel }));
       } else if (kind === 'silence') {
         const cuts = await invoke<Cut[]>('detect_silence', { ...snapshot, settings: { thresholdDb: threshold, minSilenceMs: minimum, paddingMs: padding } });
         setResult({ ...snapshot, clipId: selected!, cuts }); setEnabled(cuts.map((_, i) => i));
-        setStatus(`${cuts.length} silence ranges detected. Review before applying.`);
+        reportStatus(`${cuts.length} silence ranges detected. Review before applying.`);
       } else if (kind === 'scenes') {
         const found = await invoke<Scene[]>('detect_scenes', { ...snapshot, threshold: sceneThreshold });
         setScenes(found);
-        setStatus(`${found.length} scene${found.length === 1 ? '' : 's'} detected (heuristic — brightness/texture score, not ML).`);
+        reportStatus(`${found.length} scene${found.length === 1 ? '' : 's'} detected (heuristic — brightness/texture score, not ML).`);
       } else if (kind === 'fillers') {
         if (!current || !result!.transcript) throw new Error('Transcribe the clip first, then find fillers.');
         const cuts = await invoke<Cut[]>('detect_filler_cuts', { ...snapshot, words: result!.transcript.items });
         setFillerResult({ projectId: project.id, revision: project.revision, cuts }); setFillerEnabled(cuts.map((_, i) => i));
-        setStatus(`${cuts.length} filler-word ranges detected. Review before applying.`);
+        reportStatus(`${cuts.length} filler-word ranges detected. Review before applying.`);
       } else if (kind === 'energy') {
         // Frontend only: media_preview peaks are up to 2000 amplitude
         // buckets (0–1) spread evenly over the whole source file, so a
@@ -164,41 +171,49 @@ export function AnalysisPanel() {
           setLowEnergy(stretches);
           setEnergyNote(stretches.length ? `${stretches.length} stretch${stretches.length === 1 ? '' : 'es'} under 20% energy — consider cutting.` : 'No low-energy stretches — pacing looks even across this clip.');
         }
-        setStatus('Energy measured from the waveform peaks.');
+        reportStatus('Energy measured from the waveform peaks.');
       } else if (kind === 'rough') {
         if (!current || !result!.cuts) throw new Error('Detect silence first — the rough cut combines results you already ran.');
         const rough = await invoke<RoughCut>('rough_cut', { projectId: project.id, revision: project.revision, silence: result!.cuts.filter((_, i) => enabled.includes(i)), fillers: fillerResult ? fillerResult.cuts.filter((_, i) => fillerEnabled.includes(i)) : [], lowEnergy: lowEnergy ?? [], scenes: sceneCuts });
         setRoughResult({ ...rough, projectId: project.id, revision: project.revision }); setRoughEnabled(rough.cuts.map((_, i) => i));
-        setStatus(`${rough.cuts.length} rough-cut ranges ready. The hook is protected and never cut.`);
+        reportStatus(`${rough.cuts.length} rough-cut ranges ready. The hook is protected and never cut.`);
       } else {
         const transcript = await invoke<Transcript>('transcribe_clip', { ...snapshot, options: { provider, binary, model: effectiveModel, apiKey: key, endpoint, language, allowUpload: consent } });
         setResult({ ...snapshot, clipId: selected!, transcript });
-        setStatus(transcript.timing === 'word' ? 'Word timestamps ready for active-word captions.' : 'Segment timestamps only: whole phrases highlight; word timings were not invented.');
+        reportStatus(transcript.timing === 'word' ? 'Word timestamps ready for active-word captions.' : 'Segment timestamps only: whole phrases highlight; word timings were not invented.');
       }
-    } catch (error) { setFailure(String(error)); setStatus(''); }
-    finally { useProject.setState({ busy: false }); }
+      publishJob({...job,status:'succeeded',detail:outcome||'Analysis finished.'});
+    } catch (error) {
+      const reason=key?String(error).split(key).join('[redacted]'):String(error);
+      publishJob({...job,status:'failed',detail:reason});
+      setFailure(reason);setStatus('');
+    } finally { useProject.setState({ busy: false }); }
   }
   async function runGap(kind: 'speakers' | 'beats' | 'reframe' | 'motion-reframe' | 'face-reframe') {
     if (!native || !project || busy) return;
     setFailure('');
     useProject.setState({ busy: true, playing: false });
     const snapshot = { projectId: project.id, revision: project.revision, clipId: selected };
+    const job = {id:`analysis:${newId()}`, projectId:project.id,label:analysisLabels[kind],mutatesProject:true};
+    let outcome = '';
+    const reportStatus = (message: string) => {outcome=message;setStatus(message);};
+    publishJob({...job,status:'running',detail:asset?.name ?? 'Checking local configuration'});
     try {
       if (kind === 'speakers') {
         if (!current || !result!.transcript) throw new Error('Transcribe the clip first, then detect speaker turns.');
         const found = await invoke<DiarizationResult>('detect_speakers', { ...snapshot, words: result!.transcript.items, minPauseSecs: 0.8 });
         setSpeakers(found);
-        setStatus(`${found.turns.length} speaker turn${found.turns.length === 1 ? '' : 's'} detected (${found.method} — pause-based hints with loudness-weighted confidence, not model output). Labels appear only above 50% confidence.`);
+        reportStatus(`${found.turns.length} speaker turn${found.turns.length === 1 ? '' : 's'} detected (${found.method} — pause-based hints with loudness-weighted confidence, not model output). Labels appear only above 50% confidence.`);
       } else if (kind === 'beats') {
         const found = await invoke<BeatResult>('detect_beats', { ...snapshot });
         setBeats(found);
-        setStatus(found.bpm === null ? 'No stable pulse found — no tempo invented.' : `${found.bpm.toFixed(1)} BPM · ${found.beats.length} beats · confidence ${(found.confidence * 100).toFixed(0)}% · tempo stability ${(found.tempoStability * 100).toFixed(0)}% (${found.method}).`);
+        reportStatus(found.bpm === null ? 'No stable pulse found — no tempo invented.' : `${found.bpm.toFixed(1)} BPM · ${found.beats.length} beats · confidence ${(found.confidence * 100).toFixed(0)}% · tempo stability ${(found.tempoStability * 100).toFixed(0)}% (${found.method}).`);
       } else if (kind === 'motion-reframe') {
         if (!clip || asset?.videoStream == null) throw new Error('Select a video clip first.');
         const atSeconds = Math.max(0, Math.min((frame - clip.start) / fps, clip.duration / fps));
         const plan = await invoke<ReframePlan>('reframe_motion_clip', { ...snapshot, target: reframeTarget, atSeconds });
         setReframe(plan);
-        setStatus(plan.method === 'motion-weighted' ? `Motion-weighted reframe for ${plan.target}: crop follows the highest-motion region at the playhead (confidence ${plan.motionConfidence === null ? '—' : `${(plan.motionConfidence * 100).toFixed(0)}%`}) — no face detected.` : `Motion-weighted reframe fell back to a centre crop for ${plan.target}: the frames at the playhead were effectively static. No face detected.`);
+        reportStatus(plan.method === 'motion-weighted' ? `Motion-weighted reframe for ${plan.target}: crop follows the highest-motion region at the playhead (confidence ${plan.motionConfidence === null ? '—' : `${(plan.motionConfidence * 100).toFixed(0)}%`}) — no face detected.` : `Motion-weighted reframe fell back to a centre crop for ${plan.target}: the frames at the playhead were effectively static. No face detected.`);
       } else if (kind === 'face-reframe') {
         if (!clip || asset?.videoStream == null) throw new Error('Select a video clip first.');
         if ((clip.effects?.finishing?.speed ?? 1) !== 1) throw new Error('Face-track original-speed picture; retiming requires fresh tracking support.');
@@ -214,22 +229,26 @@ export function AnalysisPanel() {
           faceTracks[selected] = decision;
           useProject.setState({ busy: false });
           await useProject.getState().setRenderSettings({ ...settings, faceTracks }, project.id, project.revision);
-          setStatus(`Face-tracked reframe for ${plan.target}: crop follows ${plan.keyframes.length} keyframes. Saved with the project; Undo restores the previous crop. The preview follows the track; matching cover export applies the time-varying crop.`);
+          reportStatus(`Face-tracked reframe for ${plan.target}: crop follows ${plan.keyframes.length} keyframes. Saved with the project; Undo restores the previous crop. The preview follows the track; matching cover export applies the time-varying crop.`);
         } else {
           if (selected && faceTracks[selected]) {
             delete faceTracks[selected];
             useProject.setState({ busy: false });
             await useProject.getState().setRenderSettings({ ...settings, faceTracks }, project.id, project.revision);
           }
-          setStatus(`No face tracked consistently — fell back to ${plan.method} for ${plan.target}.`);
+          reportStatus(`No face tracked consistently — fell back to ${plan.method} for ${plan.target}.`);
         }
       } else {
         const plan = await invoke<ReframePlan>('reframe_clip', { ...snapshot, target: reframeTarget, focusX: null, focusY: null });
         setReframe(plan);
-        setStatus(`Centre-crop plan for ${plan.target}: ${plan.crop.width}×${plan.crop.height} at ${plan.crop.x},${plan.crop.y} — no face detected.`);
+        reportStatus(`Centre-crop plan for ${plan.target}: ${plan.crop.width}×${plan.crop.height} at ${plan.crop.x},${plan.crop.y} — no face detected.`);
       }
-    } catch (error) { setFailure(String(error)); setStatus(''); }
-    finally { useProject.setState({ busy: false }); }
+      publishJob({...job,status:'succeeded',detail:outcome||'Analysis finished.'});
+    } catch (error) {
+      const reason=key?String(error).split(key).join('[redacted]'):String(error);
+      publishJob({...job,status:'failed',detail:reason});
+      setFailure(reason);setStatus('');
+    } finally { useProject.setState({ busy: false }); }
   }
   // Speaker turn covering a transcript time, for labels in the
   // transcript view. Returns null when no turn covers the time.

@@ -837,8 +837,13 @@ fn long_form_export_preserves_picture_and_audio_across_bounded_ranges() {
             .unwrap_err()
             .contains("no safe cut"));
     }
-    let output = root.path().join("bed-master.mp4");
-    let job = manager.start(project, output.clone(), settings).unwrap();
+    let output = root.path().join("bed-master.mov");
+    let master = ExportSettings {
+        container: "mov".into(),
+        encoder: "prores_ks".into(),
+        ..settings
+    };
+    let job = manager.start(project, output.clone(), master).unwrap();
     let result = wait(&manager, job.id);
     assert_eq!(result.state, "completed", "{result:?}");
     assert!(
@@ -847,6 +852,7 @@ fn long_form_export_preserves_picture_and_audio_across_bounded_ranges() {
             .contains("1 continuous audio bed clips rendered once"),
         "{result:?}"
     );
+    assert_master_streams(&output, 195, 195 * 1600);
     let probe = Command::new(ffmpeg_path())
         .args(["-v", "error", "-i"])
         .arg(&output)
@@ -859,10 +865,10 @@ fn long_form_export_preserves_picture_and_audio_across_bounded_ranges() {
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
         .collect();
-    assert!(samples.len() >= 195 * 1600);
+    assert_eq!(samples.len(), 195 * 1600);
     // Coherent tone projection over a 960-sample window before and after
     // every new range seam. A restart produces a phase jump; a missing bed
-    // produces near-zero projection. Allow normal AAC/limiter variation.
+    // produces near-zero projection. Allow normal limiter variation.
     for boundary in [45usize, 90, 135, 180] {
         let center = boundary * 1600;
         for start in [center - 960, center] {
@@ -1040,4 +1046,82 @@ fn clip_masks_render_feathered_alpha_in_layer_order_and_roundtrip() {
             ),
         }
     }
+}
+
+fn assert_master_streams(path: &Path, frames: u64, samples: u64) {
+    let probe = Command::new(ffprobe_path())
+        .args([
+            "-v",
+            "error",
+            "-show_streams",
+            "-show_format",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(probe.status.success(), "{:?}", probe.stderr);
+    let data: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let streams = data["streams"].as_array().unwrap();
+    let video = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
+    let audio = streams.iter().find(|s| s["codec_type"] == "audio").unwrap();
+    assert_eq!(video["codec_name"], "prores");
+    assert_eq!(video["profile"], "Standard");
+    assert_eq!(video["codec_tag_string"], "apcn");
+    assert_eq!(video["pix_fmt"], "yuv422p10le");
+    assert_eq!(video["bits_per_raw_sample"], "10");
+    assert_eq!(
+        video["nb_frames"].as_str().unwrap().parse::<u64>().unwrap(),
+        frames
+    );
+    assert_eq!(audio["codec_name"], "pcm_s24le");
+    assert_eq!(audio["bits_per_sample"], 24);
+    assert_eq!(audio["sample_rate"], "48000");
+    assert_eq!(audio["channels"], 2);
+    assert_eq!(audio["time_base"], "1/48000");
+    assert_eq!(audio["duration_ts"].as_u64().unwrap(), samples);
+}
+#[test]
+fn prores_master_requires_original_mov_and_publishes_verified_422_pcm() {
+    let root = tempfile::tempdir().unwrap();
+    let project = fixture(root.path());
+    let config = ExportSettings {
+        container: "mov".into(),
+        encoder: "prores_ks".into(),
+        ..settings()
+    };
+    let mut wrong = config.clone();
+    wrong.container = "mp4".into();
+    assert!(wrong.validate().unwrap_err().contains("MOV"));
+    wrong = config.clone();
+    wrong.use_proxy = true;
+    assert!(wrong.validate().unwrap_err().contains("original media"));
+    let frames = project
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .map(|c| c.start + c.duration)
+        .max()
+        .unwrap() as u64;
+    let output = root.path().join("master.mov");
+    let manager = ExportManager::default();
+    let result = wait(
+        &manager,
+        manager
+            .start(project.clone(), output.clone(), config.clone())
+            .unwrap()
+            .id,
+    );
+    assert_eq!(result.state, "completed", "{result:?}");
+    assert_eq!(result.encoder.as_deref(), Some("prores_ks"));
+    assert!(result.disclosure.contains("8-bit compositing"));
+    assert!(result.disclosure.contains("LUFS integrated"));
+    assert_master_streams(&output, frames, frames * 1600);
+    let bytes = fs::read(&output).unwrap();
+    assert!(manager
+        .start(project, output.clone(), config)
+        .unwrap_err()
+        .contains("overwrite"));
+    assert_eq!(fs::read(output).unwrap(), bytes);
 }

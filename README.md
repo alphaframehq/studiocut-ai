@@ -8,6 +8,12 @@ StudioCut is a local-first video editor built with React, TypeScript, Rust and T
 The studio workflow described below is under development on this branch.
 The published v0.1.0 installers predate these changes.
 
+The Editing OS upgrade uses a single native project workspace:
+**Media → Director → Edit → Finish → Review → Deliver**. See the
+[product contract](docs/STUDIO_OS.md), [implementation status](docs/STUDIO_OS_STATUS.md)
+and [native qualification guide](docs/NATIVE_QUALIFICATION.md). Manual and AI editing
+share the same validated timeline and rendering path; cloud providers are optional.
+
 Originals are referenced by path and fingerprint. The optional cloud transcription
 service receives selected audio after approval. The Director can receive catalog
 metadata, transcript, preferences, a prior edit list and optionally sampled frames.
@@ -20,7 +26,7 @@ Review the consent controls before using a cloud service.
 3. In **AI Director**, draft a local assembly or select an original-speed shot and use **Analyse shot**. The latter uses local scene, pause and loudness measurements. Review pause cuts carefully because ripple edits affect every track.
 4. Pin up to six timeline clips and enter continuity notes under **Project memory**. Pinning stores clip identifiers locally. To share a middle frame from each pinned shot, enable vision and select **Only pinned shots**. Missing references are skipped. This device keeps up to eight project decision records and derives preferences from repeated votes. Project context is opt-in. Clear it in the same panel. Existing global style feedback and conversation history are separate.
 5. Choose a model and save its credential. OpenAI's `gpt-6.3-astra` uses the Responses API. Gemini Live takes typed questions, returns a transcript and optional spoken playback, and can transfer a response to an editable brief. It uses a separate, single-use session token and sends no footage or microphone audio. Provider availability and billing depend on your account.
-6. Generate one proposal or run three passes with the same model for picture, sound and color, then continuity. Each pass revises a complete EDL against the original revision. Review any successful pass, including after an interruption. Stopping takes effect after the current request. New edits invalidate old proposals. Inspect the operation list and approve the changes you want. Use undo to restore the previous timeline.
+6. Generate one proposal or assign supported provider/model targets separately to picture, sound/color and continuity before running the three sequential crew passes. Each pass revises a complete EDL against the original revision. Review any successful pass, including after an interruption. Stopping takes effect after the current request. New edits invalidate old proposals. Inspect the operation list and approve the changes you want. Use undo to restore the previous timeline.
 7. Open Export, verify the canvas and frame rate, and browse to a new output file. For vertical Full HD choose 1080 × 1920. Check the finished render for grading, audio processing and sync.
 
 The browser preview supports project files and timeline edits. Use the desktop
@@ -317,12 +323,12 @@ STYLE_GUIDE.md     UI style guide
 - Native Windows smoke tests check launch. Real footage review, macOS qualification, hardware encoding and live provider sessions require separate checks.
 - Preview approximates color, speed and audio. FFmpeg applies the full export graph. The preview uses Web Audio playback rate, so pitch can differ from the exported audio.
 
-- One export job at a time; max 128 clips per render.
+- One export job at a time; max 128 media inputs per graph. Supported long-form projects use bounded lossless ranges and one continuous master encode; unsupported stateful crossing effects and frame-rate conversion fail visibly.
 - Autosave starts after a desktop project has a saved path. Recovery snapshots are kept in application data, not beside the original project. A legacy sibling autosave project can still be opened manually; it is never automatically removed. Browser edits require manual downloads.
 
 - Video scopes are approximations of the full-resolution frame (see
   [Features](#features)).
-- Model passes share one provider and are limited to the supported edit operations. Project memory adapts prompts without training model weights.
+- Model passes can use explicitly configured provider/model routes and are limited to validated edit operations. Local readiness is checked without paid calls; real account/model availability remains unknown until verified. Project memory adapts prompts without training model weights.
 
 - Release builds need a vendor-signed license to run Director/export;
   see the Release section for the issuing tool.
