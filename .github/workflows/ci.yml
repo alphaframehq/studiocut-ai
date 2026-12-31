@@ -38,6 +38,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Native parity fixtures execute the actual TypeScript using Node 24.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: Install system dependencies
         run: |
           sudo apt-get update -qq

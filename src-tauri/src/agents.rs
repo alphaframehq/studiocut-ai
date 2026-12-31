@@ -6,12 +6,12 @@
 //! only runs ffmpeg's loudnorm filter and reports a gain suggestion.
 
 use crate::{
-    edl::{Edl, Operation},
+    edl::{Edl, Effects, Operation},
     media, Project,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
 
 /// Index-based difference between two EDLs, as reported on a proposal.
@@ -83,19 +83,13 @@ fn max_frame(project: &Project) -> u64 {
     21600u64 * project.settings.fps as u64
 }
 
-/// Asset length in project frames, or `None` for images / unknown length.
+/// Exact asset length in project frames, including bounded scene and still-picture sources.
 fn asset_frames(project: &Project, asset_id: Uuid) -> Option<u64> {
     project
         .assets
         .iter()
         .find(|a| a.id == asset_id)
-        .and_then(|a| {
-            if let Some(scene) = &a.scene3d {
-                return Some(scene.duration_frames as u64);
-            }
-            a.duration
-                .map(|d| (d * project.settings.fps as f64).floor() as u64)
-        })
+        .map(|a| u64::from(a.source_frame_limit(project.settings.fps)))
 }
 
 fn find_clip<'p>(
@@ -148,11 +142,12 @@ fn source_span(clip: &crate::timeline::Clip, source_in: u32, duration: u32) -> O
     Some(source_in as u64 + (duration as f64 * speed).ceil() as u64)
 }
 
-/// Conservative QA: drop only operations that would certainly fail
-/// [`crate::edl::compile`] — unknown clip/track, a locked track, frames
-/// out of range for the referenced clip, or an exact duplicate of an
-/// earlier operation. Kept operations stay in their original order.
-/// Never panics and never drops a valid operation.
+/// A complete valid ordered plan is preserved, including repetitions that
+/// might be meaningful after intervening operations. Invalid plans receive
+/// conservative repair: invalid effect payloads are removed first, then the
+/// legacy static fallback can discard known missing/locked/out-of-range or
+/// duplicate operations. Kept operations stay in their original order.
+/// Scene transactions are never partially repaired.
 pub fn qa_validate(project: &Project, edl: &Edl) -> (Vec<Operation>, Vec<QaDrop>) {
     // A valid ordered plan can reference tracks/assets created earlier in
     // the same plan. Never drop valid dependencies just because the original
@@ -175,6 +170,64 @@ pub fn qa_validate(project: &Project, edl: &Edl) -> (Vec<Operation>, Vec<QaDrop>
     let mut dropped = Vec::new();
     let mut seen: Vec<Value> = Vec::new();
     let max = max_frame(project);
+
+    // Removing an intrinsically invalid key list should not remove a valid
+    // new-track/insert/split dependency. Resolve immutable asset identity in
+    // operation order and retry the entire remaining transaction first.
+    // Scene updates are handled atomically above instead of inferred here.
+    let mut clip_assets: HashMap<Uuid, Uuid> = project
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .map(|c| (c.id, c.asset_id))
+        .collect();
+    let mut eligible = Vec::new();
+    for (index, op) in edl.operations.iter().enumerate() {
+        let target = match op {
+            Operation::Zoom { clip_id, .. } | Operation::Duck { clip_id, .. } => Some(clip_id),
+            _ => None,
+        };
+        let limit = target
+            .and_then(|id| clip_assets.get(id))
+            .and_then(|asset_id| asset_frames(project, *asset_id))
+            .unwrap_or(max);
+        if let Some(reason) = key_payload_error(op, limit) {
+            dropped.push(QaDrop { index, reason });
+            continue;
+        }
+        match op {
+            Operation::Insert { clip, .. }
+            | Operation::Broll { clip, .. }
+            | Operation::Sfx { clip, .. }
+            | Operation::Captions { clip, .. } => {
+                clip_assets.insert(clip.id, clip.asset_id);
+            }
+            Operation::Split {
+                clip_id, right_ids, ..
+            } => {
+                if let Some(asset_id) = clip_assets.get(clip_id).copied() {
+                    for id in right_ids {
+                        clip_assets.insert(*id, asset_id);
+                    }
+                }
+            }
+            Operation::Delete { clip_id } => {
+                clip_assets.remove(clip_id);
+            }
+            _ => {}
+        }
+        eligible.push((index, op));
+    }
+    if !dropped.is_empty() {
+        let mut repaired = edl.clone();
+        repaired.operations = eligible.iter().map(|(_, op)| (**op).clone()).collect();
+        if crate::edl::compile(project, &repaired).is_ok() {
+            return (repaired.operations, dropped);
+        }
+    }
+    // If the key-only repair still does not compile, do not trust its
+    // inferred dependencies. Re-run the original conservative fallback.
+    dropped.clear();
     let timeline_end = project
         .tracks
         .iter()
@@ -352,12 +405,12 @@ pub fn qa_validate(project: &Project, edl: &Edl) -> (Vec<Operation>, Vec<QaDrop>
                     }
                 })
             }
-            Operation::Zoom { clip_id, keys } => check_clip(project, *clip_id).or_else(|| {
+            Operation::Zoom { clip_id, .. } => check_clip(project, *clip_id).or_else(|| {
                 let (ti, clip) = find_clip(project, *clip_id)?;
                 if project.tracks[ti].kind != "video" {
                     Some("Zoom requires a video track".into())
                 } else {
-                    check_keys(keys, clip, project, true)
+                    key_payload_error(op, asset_frames(project, clip.asset_id).unwrap_or(max))
                 }
             }),
             Operation::Lut { clip_id, .. } => check_clip(project, *clip_id).or_else(|| {
@@ -368,12 +421,12 @@ pub fn qa_validate(project: &Project, edl: &Edl) -> (Vec<Operation>, Vec<QaDrop>
                     None
                 }
             }),
-            Operation::Duck { clip_id, keys } => check_clip(project, *clip_id).or_else(|| {
+            Operation::Duck { clip_id, .. } => check_clip(project, *clip_id).or_else(|| {
                 let (ti, clip) = find_clip(project, *clip_id)?;
                 if project.tracks[ti].kind != "audio" {
                     Some("Ducking requires an audio track".into())
                 } else {
-                    check_keys(keys, clip, project, false)
+                    key_payload_error(op, asset_frames(project, clip.asset_id).unwrap_or(max))
                 }
             }),
             Operation::Retime { clip_id, speed } => check_clip(project, *clip_id).or_else(|| {
@@ -424,6 +477,7 @@ pub fn qa_validate(project: &Project, edl: &Edl) -> (Vec<Operation>, Vec<QaDrop>
             None => kept.push(op.clone()),
         }
     }
+    dropped.sort_by_key(|d| d.index);
     (kept, dropped)
 }
 
@@ -442,60 +496,24 @@ fn check_clip(project: &Project, clip_id: Uuid) -> Option<String> {
     None
 }
 
-/// Keyframe bounds for Zoom (scale 1–4, centre 0–1) and Duck (gain 0–1)
-/// keys: frames must be ordered and inside the referenced clip's media.
-fn check_keys(
-    keys: &[impl Keyframe],
-    clip: &crate::timeline::Clip,
-    project: &Project,
-    zoom: bool,
-) -> Option<String> {
-    let limit = match asset_frames(project, clip.asset_id) {
-        Some(frames) => frames,
-        None => max_frame(project),
-    };
-    let mut previous: Option<u32> = None;
-    for key in keys {
-        if key.frame() as u64 > limit
-            || previous.is_some_and(|p| key.frame() <= p)
-            || !key.value_ok(zoom)
-        {
-            return Some(if zoom {
-                "Invalid zoom keyframe".into()
-            } else {
-                "Invalid duck keyframe".into()
-            });
+/// Reuse the authoritative Effects validator for key lists. The caller
+/// supplies a known source bound or the project frame maximum if unavailable.
+fn key_payload_error(op: &Operation, limit: u64) -> Option<String> {
+    let limit = limit.min(u64::from(u32::MAX)) as u32;
+    match op {
+        Operation::Zoom { keys, .. } => Effects {
+            zoom: keys.clone(),
+            ..Effects::default()
         }
-        previous = Some(key.frame());
-    }
-    None
-}
-
-trait Keyframe {
-    fn frame(&self) -> u32;
-    fn value_ok(&self, zoom: bool) -> bool;
-}
-
-impl Keyframe for crate::edl::ZoomKey {
-    fn frame(&self) -> u32 {
-        self.frame
-    }
-    fn value_ok(&self, _zoom: bool) -> bool {
-        self.scale.is_finite()
-            && (1.0..=4.0).contains(&self.scale)
-            && self.x.is_finite()
-            && (0.0..=1.0).contains(&self.x)
-            && self.y.is_finite()
-            && (0.0..=1.0).contains(&self.y)
-    }
-}
-
-impl Keyframe for crate::edl::GainKey {
-    fn frame(&self) -> u32 {
-        self.frame
-    }
-    fn value_ok(&self, _zoom: bool) -> bool {
-        self.gain.is_finite() && (0.0..=1.0).contains(&self.gain)
+        .validate("video", limit)
+        .err(),
+        Operation::Duck { keys, .. } => Effects {
+            duck: keys.clone(),
+            ..Effects::default()
+        }
+        .validate("audio", limit)
+        .err(),
+        _ => None,
     }
 }
 
@@ -917,9 +935,93 @@ mod tests {
                 y: 0.5,
             }],
         };
-        let (kept, dropped) = qa_validate(&project, &edl(project.id, vec![bad_scale, good]));
+        let proposal = edl(project.id, vec![bad_scale, good]);
+        assert!(
+            crate::edl::compile(&project, &proposal).is_err(),
+            "later valid zoom must not hide invalid earlier scale"
+        );
+        let (kept, dropped) = qa_validate(&project, &proposal);
         assert_eq!(kept.len(), 1);
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].index, 0);
+        let compiled = crate::edl::compile(&project, &edl(project.id, kept)).unwrap();
+        assert_eq!(
+            compiled.tracks[0].clips[0].effects.as_ref().unwrap().zoom[0].scale,
+            2.0
+        );
+    }
+
+    #[test]
+    fn qa_preserves_new_clip_dependencies_after_invalid_key_payload_is_removed() {
+        use crate::edl::{GainKey, Kind};
+        let (project, asset_id, _, _) = project();
+        let track_id = Uuid::new_v4();
+        let clip_id = Uuid::new_v4();
+        let add = Operation::AddTrack {
+            track_id,
+            name: "Sound".into(),
+            kind: Kind::Audio,
+        };
+        let insert = Operation::Insert {
+            track_id,
+            clip: clip(clip_id, asset_id, 0, 0, 30),
+        };
+        let bad_gain = Operation::Duck {
+            clip_id,
+            keys: vec![GainKey {
+                frame: 0,
+                gain: 1.5,
+            }],
+        };
+        let bad_source = Operation::Duck {
+            clip_id,
+            keys: vec![GainKey {
+                frame: 1801,
+                gain: 0.5,
+            }],
+        };
+        let good = Operation::Duck {
+            clip_id,
+            keys: vec![GainKey {
+                frame: 1800,
+                gain: 0.5,
+            }],
+        };
+        let proposal = edl(
+            project.id,
+            vec![
+                add.clone(),
+                insert.clone(),
+                bad_gain,
+                bad_source,
+                good.clone(),
+            ],
+        );
+        assert!(crate::edl::compile(&project, &proposal).is_err());
+        let (kept, dropped) = qa_validate(&project, &proposal);
+        assert_eq!(
+            dropped.iter().map(|d| d.index).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(kept.len(), 3);
+        let compiled = crate::edl::compile(&project, &edl(project.id, kept)).unwrap();
+        assert_eq!(
+            compiled.tracks[1].clips[0].effects.as_ref().unwrap().duck[0].frame,
+            1800
+        );
+        // Valid repeated commands on new clips stay ordered; the full plan can
+        // depend on IDs created earlier and an earlier assignment may matter.
+        let quiet = Operation::Duck {
+            clip_id,
+            keys: vec![GainKey {
+                frame: 30,
+                gain: 0.2,
+            }],
+        };
+        let valid = edl(project.id, vec![add, insert, good.clone(), quiet, good]);
+        let (kept, dropped) = qa_validate(&project, &valid);
+        assert_eq!(kept.len(), 5);
+        assert!(dropped.is_empty());
+        assert!(crate::edl::compile(&project, &edl(project.id, kept)).is_ok());
     }
 }

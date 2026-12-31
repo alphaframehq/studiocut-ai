@@ -451,10 +451,23 @@ pub fn compile(project: &Project, edl: &Edl) -> Result<Project, String> {
                 if next.tracks[t].kind != "video" {
                     return Err("Zoom requires video".into());
                 }
+                let source_limit = next
+                    .assets
+                    .iter()
+                    .find(|asset| asset.id == next.tracks[t].clips[c].asset_id)
+                    .ok_or("Clip asset not found")?
+                    .source_frame_limit(next.settings.fps);
+                // Validate this payload before replacing an earlier effect.
+                // A later Zoom cannot hide an invalid intermediate command.
+                let replacement = Effects {
+                    zoom: keys.clone(),
+                    ..Effects::default()
+                };
+                replacement.validate("video", source_limit)?;
                 next.tracks[t].clips[c]
                     .effects
                     .get_or_insert_with(Effects::default)
-                    .zoom = keys.clone();
+                    .zoom = replacement.zoom;
             }
             Operation::Lut { clip_id, preset } => {
                 let (t, c) = targets(&next, *clip_id, false)?[0];
@@ -471,10 +484,21 @@ pub fn compile(project: &Project, edl: &Edl) -> Result<Project, String> {
                 if next.tracks[t].kind != "audio" {
                     return Err("Ducking requires audio".into());
                 }
+                let source_limit = next
+                    .assets
+                    .iter()
+                    .find(|asset| asset.id == next.tracks[t].clips[c].asset_id)
+                    .ok_or("Clip asset not found")?
+                    .source_frame_limit(next.settings.fps);
+                let replacement = Effects {
+                    duck: keys.clone(),
+                    ..Effects::default()
+                };
+                replacement.validate("audio", source_limit)?;
                 next.tracks[t].clips[c]
                     .effects
                     .get_or_insert_with(Effects::default)
-                    .duck = keys.clone();
+                    .duck = replacement.duck;
             }
             Operation::CaptionStyle { clip_id, caption } => {
                 let (t, c) = targets(&next, *clip_id, false)?[0];

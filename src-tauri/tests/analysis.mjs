@@ -1,19 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { stripTypeScriptTypes } from 'node:module';
+import { withParityModules } from './typescript-parity.mjs';
 
-const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'studiocut-analysis-'));
-try {
-  for (const name of ['project', 'timeline', 'analysis', 'edl', 'finishing']) {
-    const source = fs.readFileSync(new URL(`../../src/${name}.ts`, import.meta.url), 'utf8');
-    fs.writeFileSync(path.join(temp, `${name}.mjs`), stripTypeScriptTypes(source).replace(/'\.\/(project|timeline|analysis|edl|finishing)'/g, "'./$1.mjs'"));
-  }
-  const { rippleDelete, addCaptions } = await import(pathToFileURL(path.join(temp, 'analysis.mjs')));
-  const { emptyHistory, remember, travel, editTimeline } = await import(pathToFileURL(path.join(temp, 'timeline.mjs')));
-  const { validateProject } = await import(pathToFileURL(path.join(temp, 'project.mjs')));
+await withParityModules(async load => {
+  const { rippleDelete, addCaptions } = await load('analysis');
+  const { emptyHistory, remember, travel, editTimeline } = await load('timeline');
+  const { validateProject } = await load('project');
   const project = validateProject(JSON.parse(fs.readFileSync(process.argv[2], 'utf8')));
   const cuts = [{ start: 63, end: 87 }, { start: 110, end: 120 }];
   const next = rippleDelete(project, cuts);
@@ -44,4 +36,4 @@ try {
     assert.throws(() => validateProject(invalid), /timestamps/);
   }
   fs.writeFileSync(process.argv[3], JSON.stringify(next));
-} finally { fs.rmSync(temp, { recursive: true, force: true }); }
+});

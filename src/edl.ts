@@ -131,6 +131,15 @@ export function compileEdl(project: Project, value: unknown): Project {
       case 'zoom': case 'lut': case 'duck': {
         const { track, clip } = targets(op.clipId, false)[0];
         if (track.kind !== (op.type === 'duck' ? 'audio' : 'video')) throw new Error('Effect requires the matching track kind.');
+        if (op.type !== 'lut') {
+          const asset = next.assets.find(a => a.id === clip.assetId);
+          if (!asset) throw new Error('Clip asset not found.');
+          const limit = sourceFrameLimit(asset,next.settings.fps);
+          // The current working graph may contain a newly inserted clip or updated scene.
+          // Check every payload before a later operation can overwrite it.
+          if (op.type === 'zoom') validateEffects({zoom:op.keys,lut:null,duck:[]},'video',limit);
+          else validateEffects({zoom:[],lut:null,duck:op.keys},'audio',limit);
+        }
         clip.effects ??= { zoom: [], lut: null, duck: [] };
         if (op.type === 'zoom') clip.effects.zoom = structuredClone(op.keys);
         if (op.type === 'lut') clip.effects.lut = op.preset;

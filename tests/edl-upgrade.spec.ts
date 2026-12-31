@@ -69,3 +69,20 @@ test('AI picture mask actions apply and clear the portable mask while retaining 
   expect(() => compileEdl(p, edl(p, [{ ...mask, clipId: id(5) }]))).toThrow();
   expect(() => compileEdl(p, edl(p, [{ ...mask, mask: { shape: 'ellipse', x: 0.95, y: 0.5, width: 0.6, height: 0.4, feather: 0.2 } }]))).toThrow();
 });
+
+test('zoom and duck validate each operation on the current source, not only the final overwritten effect',()=>{
+  const p=project();
+  const zoom=(frame:number,scale:number):Operation=>({type:'zoom',clipId:id(3),keys:[{frame,scale,x:.5,y:.5}]});
+  const duck=(frame:number,gain:number):Operation=>({type:'duck',clipId:id(5),keys:[{frame,gain}]});
+  expect(()=>compileEdl(p,edl(p,[zoom(10,9),zoom(10,2)]))).toThrow();
+  expect(()=>compileEdl(p,edl(p,[zoom(101,2),zoom(10,2)]))).toThrow(/effect frame/i);
+  expect(()=>compileEdl(p,edl(p,[duck(0,1.5),duck(0,.5)]))).toThrow();
+  expect(()=>compileEdl(p,edl(p,[duck(101,.5),duck(0,.5)]))).toThrow(/effect frame/i);
+  const trackId=id(7),clipId=id(8);
+  const add:Operation={type:'addTrack',trackId,kind:'audio',name:'New sound'};
+  const insert:Operation={type:'insert',trackId,clip:{id:clipId,assetId:id(1),linkId:null,start:0,sourceIn:0,duration:10}};
+  const freshDuck=(frame:number,gain:number):Operation=>({type:'duck',clipId,keys:[{frame,gain}]});
+  expect(()=>compileEdl(p,edl(p,[add,insert,freshDuck(101,.5),freshDuck(100,.5)]))).toThrow(/effect frame/i);
+  const valid=compileEdl(p,edl(p,[add,insert,freshDuck(100,.5),freshDuck(0,.2),freshDuck(100,.5)]));
+  expect(valid.tracks.at(-1)?.clips[0].effects?.duck).toEqual([{frame:100,gain:.5}]);
+});

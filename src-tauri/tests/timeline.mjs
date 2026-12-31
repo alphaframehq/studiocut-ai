@@ -1,19 +1,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { stripTypeScriptTypes } from 'node:module';
+import { withParityModules } from './typescript-parity.mjs';
 
-const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'studiocut-contract-'));
-try {
-  for (const name of ['project', 'timeline', 'analysis', 'edl', 'finishing']) {
-    const source = fs.readFileSync(new URL(`../../src/${name}.ts`, import.meta.url), 'utf8');
-    const output = stripTypeScriptTypes(source).replace(/'\.\/(project|timeline|analysis|edl|finishing)'/g, "'./$1.mjs'");
-    fs.writeFileSync(path.join(temp, `${name}.mjs`), output);
-  }
-  const { validateProject } = await import(pathToFileURL(path.join(temp, 'project.mjs')));
-  const { editTimeline, remember, travel, emptyHistory, audible } = await import(pathToFileURL(path.join(temp, 'timeline.mjs')));
+await withParityModules(async load => {
+  const { validateProject } = await load('project');
+  const { editTimeline, remember, travel, emptyHistory, audible } = await load('timeline');
   let project = validateProject(JSON.parse(fs.readFileSync(process.argv[2], 'utf8')));
   const assetId = project.assets[0].id;
   const initial = structuredClone(project);
@@ -68,7 +59,4 @@ try {
   assert.deepEqual(travel(mixUndo.project, mixUndo.history, 'redo').project.renderSettings, mixed.renderSettings);
   fs.writeFileSync(process.argv[3], JSON.stringify(project, null, 2));
   console.log('TypeScript linked editing, validation, history, mute/solo and Rust contract passed.');
-} finally {
-  for (const name of ['project.mjs', 'timeline.mjs', 'analysis.mjs', 'edl.mjs', 'finishing.mjs']) { const file = path.join(temp, name); if (fs.existsSync(file)) fs.unlinkSync(file); }
-  fs.rmdirSync(temp);
-}
+});

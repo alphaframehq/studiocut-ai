@@ -1,18 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { stripTypeScriptTypes } from 'node:module';
-const temp=fs.mkdtempSync(path.join(os.tmpdir(),'studiocut-director-'));
-try {
-  for (const name of ['project','timeline','analysis','edl','effects','finishing']) {
-    const source=fs.readFileSync(new URL(`../../src/${name}.ts`,import.meta.url),'utf8');
-    fs.writeFileSync(path.join(temp,`${name}.mjs`),stripTypeScriptTypes(source).replace(/'\.\/(project|timeline|analysis|edl|finishing)'/g,"'./$1.mjs'"));
-  }
-  const {compileEdl}=await import(pathToFileURL(path.join(temp,'edl.mjs')));
-  const {travel,remember,emptyHistory}=await import(pathToFileURL(path.join(temp,'timeline.mjs')));
-  const {gainAt,zoomAt,applyLut}=await import(pathToFileURL(path.join(temp,'effects.mjs')));
+import { withParityModules } from './typescript-parity.mjs';
+
+await withParityModules(async load => {
+  const {compileEdl}=await load('edl');
+  const {travel,remember,emptyHistory}=await load('timeline');
+  const {gainAt,zoomAt,applyLut}=await load('effects');
   const {project,cases}=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
   let passed=0;
   for (const test of cases) {
@@ -20,9 +13,9 @@ try {
     else assert.throws(()=>compileEdl(project,test.edl),JSON.stringify(test.edl));
     passed++;
   }
-  const {defaultFinishing,validateFinishing,validateCube}=await import(pathToFileURL(path.join(temp,'finishing.mjs')));
-  const {validateProject}=await import(pathToFileURL(path.join(temp,'project.mjs')));
-  const {sourceOffset}=await import(pathToFileURL(path.join(temp,'timeline.mjs')));
+  const {defaultFinishing,validateFinishing,validateCube}=await load('finishing');
+  const {validateProject}=await load('project');
+  const {sourceOffset}=await load('timeline');
   const finishing=defaultFinishing();validateFinishing(finishing,'video',300);assert.throws(()=>validateFinishing({...finishing,speed:NaN},'video',300));
   assert.throws(()=>validateCube('LUT_3D_SIZE 2\nNaN 0 0'));
   const graded=structuredClone(project);graded.schemaVersion=6;graded.tracks[0].clips[0].effects={zoom:[],lut:'warm',duck:[],finishing};validateProject(graded);assert.equal(compileEdl(graded,cases[0].edl).schemaVersion,6);
@@ -35,4 +28,4 @@ try {
   assert.equal(zoomAt([{frame:0,scale:1,x:0.5,y:0.5},{frame:30,scale:3,x:0.5,y:0.5}],15).scale,2);
   const pixels=new Uint8ClampedArray([123,54,216,255,0,255,128,255]);const expected=pixels.slice();applyLut(pixels,'identity');assert.deepEqual(pixels,expected);applyLut(pixels,'warm');assert.notDeepEqual(pixels,expected);
   console.log(`Director deterministic contract eval: ${passed}/${cases.length} TypeScript cases agree with Rust; stale/locked rejection, zoom/gain interpolation and real 3D LUT processing passed. This is not a model-quality evaluation.`);
-} finally {fs.rmSync(temp,{recursive:true,force:true});}
+});
