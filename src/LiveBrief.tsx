@@ -44,7 +44,8 @@ export function LiveBrief({
   }
   useEffect(() => {
     const leave = () => {
-      if (location.hash !== '#/director') stop();
+      const path = location.hash.split('?')[0];
+      if (path !== '#/director' && !/^#\/studio\/[^/]+\/director\/?$/.test(path)) stop();
     };
     window.addEventListener('hashchange', leave);
     return () => {
@@ -155,7 +156,7 @@ export function LiveBrief({
     >
       <summary>Gemini 4 Live · discuss the cut</summary>
       <p>
-        Use the saved Gemini key for the selected model. Only the typed question and context shown here go to Live.
+        Uses a separate Gemini 4 Live session, not your selected editing model. It uses the saved Gemini credential. Only the typed question and context shown here go to Live.
         No microphone, media or timeline edits.
       </p>
       <pre>{context}</pre>

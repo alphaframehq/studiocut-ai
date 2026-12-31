@@ -38,9 +38,12 @@ import {
 } from './studioAgent';
 import './director.css';
 
-type Provider =
-  'gemini' | 'openai' | 'claude' | 'groq' | 'openrouter' | 'compatible' | 'ollama' | 'bedrock' | 'vertex';
-type Config = { provider: Provider; model: string; endpoint: string; maxTokens: number };
+import {
+  capabilities, modelSupportsVision, readRoutes, writeRoutes, resolveCrew, roleNames,
+  validateRoute, readCheckpoint, writeCheckpoint,
+  type CrewRole, type RoleRoutes, type CrewCheckpoint, type Provider, type DirectorConfig as Config,
+} from './directorRuntime';
+
 type Trace = {
   requestId: string;
   provider: string;
@@ -70,19 +73,6 @@ type Proposal = {
 // modelSupportsVision below. The backend type in preferences.ts is
 // intentionally untouched; this local extension carries the flag.
 type VisionListedModel = DirectorListedModel & { vision?: boolean };
-/** Local mirror of the backend vision-capability rule (OpenAI and
- * Gemini vision-capable models only). Used when a cached model entry
- * carries no vision flag yet. Unknown capability means no frames. */
-function modelSupportsVision(provider: Provider, model: string): boolean {
-  const id = model.trim().toLowerCase();
-  if (provider === 'openai')
-    return (
-      id === 'gpt-6.3-astra' ||
-      ['gpt-4o', 'gpt-4.1', 'gpt-4-turbo', 'gpt-5', 'chatgpt-4o'].some((p) => id.startsWith(p))
-    );
-  if (provider === 'gemini') return id.startsWith('gemini-') && !id.includes('embedding');
-  return false;
-}
 type Continuing = { id: string; edl: Edl; summary: string };
 type LoudnessResult = { integratedLufs: number; gainDb: number; targetLufs: number };
 const providers: [Provider, string][] = [
@@ -129,6 +119,10 @@ export function DirectorPanel() {
   const [persisted, setPersisted] = useState(true);
   const [includeContext, setIncludeContext] = useState(false);
   const [crew, setCrew] = useState(false);
+  const [routes, setRoutes] = useState<RoleRoutes>(() => readRoutes(project?.id ?? ''));
+  const [routeWarning, setRouteWarning] = useState('');
+  const [checkpoint, setCheckpoint] = useState<CrewCheckpoint | null>(() => project ? readCheckpoint(project) : null);
+  const [sharePreferences, setSharePreferences] = useState(true);
   const [evidence, setEvidence] = useState<Evidence | null>(null);
   const [phase, setPhase] = useState('');
   const [log, setLog] = useState<string[]>([]);
@@ -205,6 +199,9 @@ export function DirectorPanel() {
   const [connectionKeyNote, setConnectionKeyNote] = useState('');
   useEffect(() => {
     setConsent(false);
+    setMemory(readMemory(project?.id ?? ''));
+    setRoutes(readRoutes(project?.id ?? ''));
+    setCheckpoint(project ? readCheckpoint(project) : null);
     setContext(null);
     setProposal(null);
     setProposalId(null);
@@ -355,9 +352,8 @@ export function DirectorPanel() {
   }
   // Vision: the selected model entry reports its capability; cached
   // entries without the flag fall back to the local capability rule.
-  const selectedModel = models.find((m) => m.id === config.model);
-  const visionSupported =
-    !!config.model && (selectedModel?.vision ?? modelSupportsVision(config.provider, config.model));
+  const visionConfig = crew ? routes['Picture editor'] ?? config : config;
+  const visionSupported = !!visionConfig.model && modelSupportsVision(visionConfig.provider, visionConfig.model);
   const visionWillSend = visionSupported && visionEnabled;
   // Show what vision would send before the user consents. The preview
   // command is optional: when it is unavailable the panel falls back
@@ -373,7 +369,7 @@ export function DirectorPanel() {
       {
         projectId: project.id,
         revision: project.revision,
-        config,
+        config: visionConfig,
         vision: {
           enabled: true,
           referenceClips: pinsOnly ? memory.references : null,
@@ -407,8 +403,10 @@ export function DirectorPanel() {
     visionWillSend,
     project?.id,
     project?.revision,
-    config.provider,
-    config.model,
+    visionConfig.provider,
+    visionConfig.model,
+    visionConfig.endpoint,
+    visionConfig.maxTokens,
     visionScenes,
     pinsOnly,
     memory.references,
@@ -417,8 +415,15 @@ export function DirectorPanel() {
     setConsent(false);
   }, [
     config.model,
+    config.maxTokens,
+    goal,
+    style,
+    mode,
+    instruction,
     includeContext,
     crew,
+    routes,
+    sharePreferences,
     memory,
     evidence,
     visionWillSend,
@@ -489,6 +494,25 @@ export function DirectorPanel() {
   const stale =
     proposal && (proposal.edl.projectId !== project.id || proposal.edl.baseRevision !== project.revision);
   const cloud = config.provider !== 'ollama';
+  const runRoutes = resolveCrew(config, routes, crew);
+  const runCloud = runRoutes.some((r) => r.config.provider !== 'ollama');
+  const requestCloud = cloud || runCloud;
+  const tokenAllowance = runRoutes.reduce((sum, r) => sum + r.config.maxTokens, 0);
+  function assignRole(role: CrewRole, assign: boolean) {
+    try {
+      const next = { ...routes };
+      if (assign) {
+        validateRoute(config);
+        next[role] = { ...config };
+      } else delete next[role];
+      setRoutes(next);
+      setRouteWarning(writeRoutes(project!.id, next) ? '' : 'Role routes are session only: local storage unavailable.');
+    } catch (e) { setRouteWarning(String(e)); }
+  }
+  function saveCheckpoint(next: CrewCheckpoint | null) {
+    setCheckpoint(next);
+    if (!writeCheckpoint(project!.id, next)) setRouteWarning('Crew checkpoint could not be saved; current draft remains reviewable.');
+  }
   const summaries = proposal ? summarize(proposal.edl, project) : [];
   const operations = proposal?.edl.operations ?? [];
   const isStaged =
@@ -564,6 +588,7 @@ export function DirectorPanel() {
       remember(learn(memory, current.edl.baseRevision, appliedOps, rejectedOps));
       setDrafts([]);
       setLog([]);
+      saveCheckpoint(null);
       recordApplyFeedback(current, appliedOps, rejectedOps);
       if (stage === 'rough') {
         // Keep the polish ops for the next step, rebased onto the new
@@ -615,8 +640,9 @@ export function DirectorPanel() {
         setPendingModifiedOp(null);
         refreshFeedback();
       }
-      if (cloud && !consent) throw new Error('Confirm provider access before sending.');
-      const learned = buildLearnedPreferences();
+      if (runCloud && !consent) throw new Error('Confirm provider access before sending.');
+      for (const route of runRoutes) validateRoute(route.config);
+      const learned = sharePreferences ? buildLearnedPreferences() : '';
       setMessages((m) => [...m.slice(-15), { role: 'You', text }]);
       setTitles(null);
       setLog([]);
@@ -625,9 +651,14 @@ export function DirectorPanel() {
       setProposal(null);
       setProposalId(null);
       const workflow = crew ? passes : [['Director', '']];
+      // Keep explicit routing stable throughout the run; no substitutions or retrying with another provider.
+      const configs = runRoutes.map(r => r.config);
+      if (crew) saveCheckpoint(null);
       let previous = effectiveContinuing;
       let result: Proposal | null = null;
-      for (const [label, role] of workflow) {
+      for (let i = 0; i < workflow.length; i++) {
+        const [label, role] = workflow[i];
+        const passConfig = configs[i];
         if (stop.current || useProject.getState().project !== project)
           throw new Error('Stopped before next pass. No changes applied.');
         const brief =
@@ -642,7 +673,7 @@ export function DirectorPanel() {
         const next: Proposal = await invoke('director_propose', {
           projectId: project.id,
           revision: project.revision,
-          config,
+          config: passConfig,
           instruction: brief,
           consent,
           mode: 'edit',
@@ -650,14 +681,14 @@ export function DirectorPanel() {
           previousEdl: previous?.edl ?? null,
           learnedPreferences: learned || null,
           vision: {
-            enabled: visionWillSend && result === null,
+            enabled: visionWillSend && result === null && modelSupportsVision(passConfig.provider, passConfig.model),
             referenceClips: pinsOnly && result === null ? memory.references : null,
             clipId: visionScenes?.clipId ?? null,
             scenes: visionScenes?.scenes ?? [],
           },
         });
-        if (stop.current || useProject.getState().project !== project)
-          throw new Error('Stopped or timeline changed. No edits applied.');
+        if (useProject.getState().project !== project)
+          throw new Error('Timeline changed. No edits applied.');
         compileEdl(project, next.edl);
         if (!next.edl.operations.length)
           throw new Error(label + ' returned no valid edits. Review the previous pass or revise the brief.');
@@ -671,7 +702,11 @@ export function DirectorPanel() {
           ...rows,
           label + ' · ' + next.edl.operations.length + ' edits · ' + (next.qaDropped?.length ?? 0) + ' dropped',
         ]);
-        if (crew) setDrafts((d) => [...d, { label, result: next }]);
+        if (crew) {
+          setDrafts((d) => [...d, { label, result: next }]);
+          saveCheckpoint({ label, edl: next.edl, proposalId: previous.id, at: Date.now() });
+        }
+        if (stop.current) throw new Error('Stopped after validating this request. No edits applied; review the saved crew draft.');
       }
       if (!result) return;
       showReview(result);
@@ -685,7 +720,7 @@ export function DirectorPanel() {
       const text = `Suggest 5 video titles and 3 opening hooks for this project. Base them only on the asset names and transcript in the context.${goal ? ` Topic: ${goal}.` : ''}${instruction ? ` Note: ${instruction}` : ''}`;
       setTitles(null);
       setConsent(false);
-      const learned = buildLearnedPreferences();
+      const learned = sharePreferences ? buildLearnedPreferences() : '';
       const result = await invoke<Proposal>('director_propose', {
         projectId: project.id,
         revision: project.revision,
@@ -764,6 +799,7 @@ export function DirectorPanel() {
     setTimeout(() => instructionRef.current?.focus(), 0);
   }
   function discardProposal() {
+    saveCheckpoint(null);
     if (proposal && !stale) remember(learn(memory, project!.revision, [], proposal.edl.operations));
     setDrafts([]);
     setLog([]);
@@ -920,13 +956,44 @@ export function DirectorPanel() {
                 disabled={working}
                 onChange={(e) => setCrew(e.target.checked)}
               />
-              Three passes with the selected model
+              Three passes (specialist crew)
             </label>
             {crew && (
-              <p>
-                Picture edit → sound and color → continuity. Up to three proposal requests. Each receives the
-                previous draft. Only the first can receive frames.
-              </p>
+              <details open>
+                <summary>Specialist routing · explicit provider choices</summary>
+                <p>Picture → sound and color → continuity. Choose a model under Setup, then assign it to a role.
+                  Unassigned roles use the current model. No automatic provider substitution. Only the picture pass may receive frames.</p>
+                {roleNames.map(role => {
+                  const assigned = routes[role];
+                  const target = assigned ?? config;
+                  const manifest = capabilities(target);
+                  return <div key={role} className="director-notice">
+                    <strong>{role}</strong><p>{target.provider} · {target.model || 'No model selected'} · {manifest.location}
+                      {' · '}{manifest.acceptsFrames ? 'Frame-capable adapter' : 'Metadata-only adapter'}
+                      {' · '}{target.maxTokens} output tokens · {manifest.readiness}</p>
+                    <button className="button secondary" disabled={working || !config.model}
+                      onClick={() => assignRole(role, true)}>Assign current model to {role}</button>
+                    {assigned && <button className="button secondary" disabled={working}
+                      onClick={() => assignRole(role, false)}>Use default for {role}</button>}
+                  </div>;
+                })}
+                <p>Maximum output token allowances combined: {tokenAllowance.toLocaleString()}.
+                  Input, reasoning, rate-limit retries and provider pricing can add cost. This is not a monetary cap.</p>
+              </details>
+            )}
+            {routeWarning && <p role="alert">{routeWarning}</p>}
+            {checkpoint && checkpoint.edl.baseRevision === project.revision && (
+              <div className="director-notice">
+                <p>Saved crew checkpoint: {checkpoint.label} · revision {checkpoint.edl.baseRevision}. No edits applied.</p>
+                <button className="button secondary" disabled={working}
+                  onClick={() => void task(async () => {
+                    const recovered = readCheckpoint(project);
+                    if (!recovered) throw new Error('Saved draft no longer matches this revision.');
+                    showReview({ edl: recovered.edl, id: recovered.proposalId });
+                    setStatus('Recovered validated draft; no model request made.');
+                  })}>Review saved crew draft</button>
+                <button className="button secondary" disabled={working} onClick={() => saveCheckpoint(null)}>Forget saved crew draft</button>
+              </div>
             )}
             {working && (
               <p role="status">
@@ -1081,7 +1148,7 @@ export function DirectorPanel() {
                   {connectionKeyNote && <p>{connectionKeyNote}</p>}
                 </>
               )}
-              {config.model && visionSupported && (
+              {visionConfig.model && visionSupported && (
                 <>
                   <label className="consent">
                     <input
@@ -1094,7 +1161,7 @@ export function DirectorPanel() {
                   </label>
                   <p>
                     {visionPreview ||
-                      'Frames are taken at scene boundaries when available, otherwise evenly spaced across the project. Each frame is at most 500 KB. Frames are sent only to this provider, using your configured key.'}
+                      'Frames are taken at scene boundaries when available, otherwise evenly spaced across the project. Each frame is at most 500 KB. Frames go only to the first-pass provider: ' + visionConfig.provider + ' / ' + visionConfig.model + '.'}
                   </p>
                   {visionWillSend && (
                     <label className="consent">
@@ -1132,7 +1199,7 @@ export function DirectorPanel() {
                   )}
                 </>
               )}
-              {config.model && !visionSupported && (
+              {visionConfig.model && !visionSupported && (
                 <p>
                   This model does not support vision, so the proposal uses project metadata only — no video frames
                   are sent.
@@ -1338,7 +1405,23 @@ export function DirectorPanel() {
                 <pre>{JSON.stringify(context.data, null, 2)}</pre>
               </details>
             )}
-            {cloud && (
+            <label className="consent">
+              <input type="checkbox" checked={sharePreferences} disabled={working}
+                onChange={e => setSharePreferences(e.target.checked)} />
+              Include global learned editing preferences
+            </label>
+            <details>
+              <summary>Review planned network recipients and limits</summary>
+              <pre>{JSON.stringify(runRoutes.map(r => ({
+                role: r.role, provider: r.config.provider, model: r.config.model,
+                location: capabilities(r.config).location, outputTokens: r.config.maxTokens,
+                endpoint: r.config.endpoint || 'Provider default',
+              })), null, 2)}</pre>
+              <p>Every pass receives the brief and bounded catalog/transcript. Optional project context and global
+                preferences are included as selected. Later specialists receive the newly generated preceding EDL.
+                Review catalog data above; this is a plan, not an exact preview of future responses.</p>
+            </details>
+            {requestCloud && (
               <label className="consent">
                 <input
                   type="checkbox"
@@ -1349,7 +1432,7 @@ export function DirectorPanel() {
                 I approve sending this brief, enabled project context, learned preferences, previous draft and
                 bounded catalog/transcript context
                 {visionWillSend ? ' and up to 6 video frames from the footage' : ''} to{' '}
-                {providers.find((p) => p[0] === config.provider)?.[1]}.
+                {Array.from(new Set([...runRoutes.map(r => r.config.provider), config.provider])).map(id => providers.find(p => p[0] === id)?.[1]).join(', ')}.
               </label>
             )}
             <button
@@ -1359,7 +1442,7 @@ export function DirectorPanel() {
                 working ||
                 busy ||
                 !config.model ||
-                (cloud && !consent) ||
+                (runCloud && !consent) ||
                 !(instruction.trim() || goal.trim())
               }
               onClick={() => void request()}

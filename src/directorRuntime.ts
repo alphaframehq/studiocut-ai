@@ -1,0 +1,111 @@
+import { compileEdl, type Edl } from './edl';
+import type { Project } from './project';
+
+export type Provider =
+  'gemini' | 'openai' | 'claude' | 'groq' | 'openrouter' | 'compatible' | 'ollama' | 'bedrock' | 'vertex';
+export type DirectorConfig = { provider: Provider; model: string; endpoint: string; maxTokens: number };
+export const roleNames = ['Picture editor', 'Sound & color', 'Continuity editor'] as const;
+export type CrewRole = (typeof roleNames)[number];
+export type RoleRoutes = Partial<Record<CrewRole, DirectorConfig>>;
+
+// Adapter capabilities, not proof that a particular account/model is accessible.
+export const providerManifest = {
+  gemini: { location: 'cloud', protocol: 'GenerateContent', vision: 'model-dependent' },
+  openai: { location: 'cloud', protocol: 'Responses / Chat Completions', vision: 'model-dependent' },
+  claude: { location: 'cloud', protocol: 'Messages', vision: 'metadata-only' },
+  groq: { location: 'cloud', protocol: 'Chat Completions', vision: 'metadata-only' },
+  openrouter: { location: 'cloud', protocol: 'Chat Completions', vision: 'metadata-only' },
+  compatible: { location: 'external', protocol: 'Chat Completions', vision: 'metadata-only' },
+  ollama: { location: 'local', protocol: 'Ollama chat', vision: 'metadata-only' },
+  bedrock: { location: 'cloud', protocol: 'Converse', vision: 'metadata-only' },
+  vertex: { location: 'cloud', protocol: 'GenerateContent', vision: 'metadata-only' },
+} as const;
+
+export function modelSupportsVision(provider: Provider, model: string): boolean {
+  const id = model.trim().toLowerCase();
+  if (provider === 'openai')
+    return id === 'gpt-6.3-astra' ||
+      ['gpt-4o', 'gpt-4.1', 'gpt-4-turbo', 'gpt-5', 'chatgpt-4o'].some((p) => id.startsWith(p));
+  return provider === 'gemini' && id.startsWith('gemini-') && !id.includes('embedding');
+}
+
+export function capabilities(config: DirectorConfig) {
+  return {
+    ...providerManifest[config.provider],
+    model: config.model,
+    acceptsFrames: modelSupportsVision(config.provider, config.model),
+    output: 'Validated edit proposal',
+    tokenLimit: config.maxTokens,
+    readiness: 'Configured, not live-verified',
+  };
+}
+
+function validConfig(value: unknown): value is DirectorConfig {
+  if (!value || typeof value !== 'object') return false;
+  const c = value as DirectorConfig;
+  if (!Object.prototype.hasOwnProperty.call(providerManifest, c.provider) ||
+      typeof c.model !== 'string' || !c.model.trim() || c.model.length > 200 ||
+      typeof c.endpoint !== 'string' || c.endpoint.length > 2048 ||
+      !Number.isInteger(c.maxTokens) || c.maxTokens < 256 || c.maxTokens > 8192) return false;
+  if (c.endpoint) {
+    try {
+      const u = new URL(c.endpoint);
+      if (u.username || u.password || u.search || u.hash) return false;
+      if (c.provider === 'ollama')
+        return u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)
+          && u.pathname === '/api/chat';
+      if (u.protocol !== 'https:') return false;
+    } catch { return false; }
+  }
+  return !['compatible', 'ollama', 'bedrock', 'vertex'].includes(c.provider) || !!c.endpoint;
+}
+
+export function validateRoute(config: DirectorConfig) {
+  if (!validConfig(config)) throw new Error('Choose a model, valid endpoint and 256–8192 output tokens before assigning a role.');
+}
+
+export function resolveCrew(primary: DirectorConfig, routes: RoleRoutes, crew: boolean) {
+  return crew ? roleNames.map((role) => ({ role, config: routes[role] ?? primary })) :
+    [{ role: 'Director', config: primary }];
+}
+
+const routesKey = (id: string) => 'studiocut.crew.routes.' + id;
+export function readRoutes(id: string): RoleRoutes {
+  try {
+    const value = JSON.parse(localStorage.getItem(routesKey(id)) || '{}');
+    const routes: RoleRoutes = {};
+    for (const role of roleNames) if (validConfig(value[role])) routes[role] = value[role];
+    return routes;
+  } catch { return {}; }
+}
+export function writeRoutes(id: string, routes: RoleRoutes) {
+  try { localStorage.setItem(routesKey(id), JSON.stringify(routes)); return true; }
+  catch { return false; }
+}
+
+export type CrewCheckpoint = { label: string; edl: Edl; proposalId: string; at: number };
+const checkpointKey = (id: string) => 'studiocut.crew.checkpoint.' + id;
+export function readCheckpoint(project: Project): CrewCheckpoint | null {
+  try {
+    const raw = localStorage.getItem(checkpointKey(project.id));
+    if (!raw || raw.length > 262144) return null;
+    const c = JSON.parse(raw) as CrewCheckpoint;
+    if (typeof c.label !== 'string' || typeof c.proposalId !== 'string' ||
+        !roleNames.some((role) => role === c.label) || !Number.isFinite(c.at) ||
+        c.edl.projectId !== project.id || c.edl.baseRevision !== project.revision ||
+        !c.edl.operations.length) return null;
+    compileEdl(project, c.edl);
+    return c;
+  } catch { return null; }
+}
+export function writeCheckpoint(id: string, checkpoint: CrewCheckpoint | null) {
+  try {
+    if (!checkpoint) localStorage.removeItem(checkpointKey(id));
+    else {
+      const raw = JSON.stringify(checkpoint);
+      if (raw.length > 262144) return false;
+      localStorage.setItem(checkpointKey(id), raw);
+    }
+    return true;
+  } catch { return false; }
+}
