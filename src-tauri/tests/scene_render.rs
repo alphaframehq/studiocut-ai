@@ -88,7 +88,7 @@ fn exact_scene_lease_rejects_replay_and_preserves_alpha_through_native_export() 
     let scene_id = Uuid::new_v4();
     let scene = Scene3D {
         version: 1,
-        duration_frames: 3,
+        duration_frames: 31,
         objects: vec![],
         camera: SceneCamera {
             position: [0.0, 0.0, 5.0],
@@ -103,7 +103,8 @@ fn exact_scene_lease_rejects_replay_and_preserves_alpha_through_native_export() 
         background: None,
     };
     project = create_scene_asset(&project, scene_id, "Editable scene", scene, 1).unwrap();
-    // This synthetic sequence uses only source frames 1 and 2 in the edit.
+    // Use source frames 29 and 30, straddling the independently verified
+    // 30fps chunk boundary. Earlier red frames must never replace them.
     let finishing = Finishing {
         mask: Some(ClipMask {
             shape: MaskShape::Rectangle,
@@ -125,7 +126,7 @@ fn exact_scene_lease_rejects_replay_and_preserves_alpha_through_native_export() 
     project.tracks.push(track(
         scene_id,
         "Scene",
-        1,
+        29,
         2,
         Some(Effects {
             finishing: Some(finishing),
@@ -180,7 +181,7 @@ fn exact_scene_lease_rejects_replay_and_preserves_alpha_through_native_export() 
     let plan = frames.begin(&project, &settings, &cache).unwrap();
     assert_eq!(plan.assets.len(), 1);
     assert_eq!(plan.assets[0].asset_id, scene_id);
-    assert_eq!(plan.assets[0].frame_count, 3);
+    assert_eq!(plan.assets[0].frame_count, 31);
     assert!(frames
         .push_frame(&project, plan.token, scene_id, 1, &red)
         .is_err());
@@ -213,16 +214,27 @@ fn exact_scene_lease_rejects_replay_and_preserves_alpha_through_native_export() 
     assert!(frames.take(&project, plan.token, &settings).is_err());
     assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
     let plan = frames.begin(&project, &settings, &cache).unwrap();
-    frames.cancel(plan.token).unwrap();
+    let cancelled = plan.token;
+    frames.cancel(cancelled).unwrap();
+    frames.cancel(cancelled).unwrap();
     assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
     let plan = frames.begin(&project, &settings, &cache).unwrap();
-    for (frame, png) in [&red, &lime, &white].into_iter().enumerate() {
+    frames.cancel(cancelled).unwrap(); // stale cancellation cannot destroy newer staging
+    for frame in 0..31 {
+        let png = if frame == 29 {
+            &lime
+        } else if frame == 30 {
+            &white
+        } else {
+            &red
+        };
         frames
-            .push_frame(&project, plan.token, scene_id, frame as u32, png)
+            .push_frame(&project, plan.token, scene_id, frame, png)
             .unwrap();
     }
     let lease = frames.take(&project, plan.token, &settings).unwrap();
     assert!(frames.take(&project, plan.token, &settings).is_err());
+    frames.cancel(plan.token).unwrap(); // handed off; native render owns cleanup
     let original = project.clone();
     let job = manager
         .start_with_scene_sources(project.clone(), output.clone(), settings, None, Some(lease))
@@ -243,6 +255,16 @@ fn exact_scene_lease_rejects_replay_and_preserves_alpha_through_native_export() 
         );
         thread::sleep(Duration::from_millis(25));
     }
+    let progress = manager
+        .progress(Some(job.id), Some(job.sequence))
+        .unwrap()
+        .unwrap();
+    assert!(progress.events.iter().any(|s| s
+        .disclosure
+        .contains("Verified lossless 3D alpha chunk 1/2")));
+    assert!(progress.events.iter().any(|s| s
+        .disclosure
+        .contains("Verified lossless 3D alpha chunk 2/2")));
     // The background thread drops its lease after publishing the result.
     for _ in 0..20 {
         if fs::read_dir(&cache).unwrap().count() == 0 {

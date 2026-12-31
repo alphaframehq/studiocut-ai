@@ -205,12 +205,12 @@ try {
   const inspector = page.getByRole('region', { name: '3D scene inspector' });
   await expect(inspector).toBeVisible();
   await inspector.getByLabel('Scene name', { exact: true }).fill('Native dynamic scene');
-  await inspector.getByLabel('Scene duration (frames)', { exact: true }).fill('12');
+  await inspector.getByLabel('Scene duration (frames)', { exact: true }).fill('31');
   await inspector.getByLabel('Primitive').selectOption('box');
   await inspector.getByLabel('Object color').fill('#ff2610');
   await expect(inspector.getByLabel('Transparent background')).toBeChecked();
-  await inspector.getByLabel('Scene source frame', { exact: true }).fill('11');
-  await expect(inspector.getByLabel('Scene source frame')).toHaveValue('11');
+  await inspector.getByLabel('Scene source frame', { exact: true }).fill('30');
+  await expect(inspector.getByLabel('Scene source frame')).toHaveValue('30');
   await inspector.getByRole('button', { name: 'Add key at source frame', exact: true }).click();
   await inspector.getByLabel('Position X', { exact: true }).fill('2.5');
   await inspector.getByRole('button', { name: 'Create 3D scene', exact: true }).click();
@@ -225,8 +225,8 @@ try {
   let sceneSaved = JSON.parse(await fs.readFile(projectPath, 'utf8'));
   const sceneAsset = sceneSaved.assets.find(a => a.kind === 'scene3d');
   assert(sceneAsset?.scene3d && sceneAsset.sourcePath.startsWith('scene3d:'), '3D scene must remain an editable virtual source');
-  assert.equal(sceneAsset.scene3d.durationFrames, 12);
-  assert.equal(sceneAsset.scene3d.objects[0].keyframes[0].frame, 11);
+  assert.equal(sceneAsset.scene3d.durationFrames, 31);
+  assert.equal(sceneAsset.scene3d.objects[0].keyframes[0].frame, 30);
   const sceneTrack = sceneSaved.tracks.find(t => t.clips.some(c => c.assetId === sceneAsset.id));
   assert(sceneTrack);
   if (sceneSaved.tracks.find(t => t.kind === 'video').id !== sceneTrack.id) {
@@ -281,8 +281,9 @@ try {
     return changed;
   }
   const changedFirst=diff(sampleFrame(master,0),sampleFrame(sceneOutput,0));
-  const changedLast=diff(sampleFrame(master,11),sampleFrame(sceneOutput,11));
-  const afterEnd=diff(sampleFrame(master,20),sampleFrame(sceneOutput,20));
+  // Frame 30 is the first source frame after the 30-frame alpha chunk.
+  const changedLast=diff(sampleFrame(master,30),sampleFrame(sceneOutput,30));
+  const afterEnd=diff(sampleFrame(master,40),sampleFrame(sceneOutput,40));
   assert(changedFirst.size>60&&changedLast.size>60,'Actual 3D pixels must appear over picture at both frames');
   assert(changedFirst.size<96*54*.55&&changedLast.size<96*54*.55,'Transparent background must preserve the underlying picture');
   const motion=[...changedFirst].filter(i=>!changedLast.has(i)).length+[...changedLast].filter(i=>!changedFirst.has(i)).length;
@@ -293,7 +294,7 @@ try {
   await expect(page.locator('.export-progress strong')).toContainText('completed',{timeout:30000});
   await page.screenshot({path:path.join(outputArtifacts,'native-3d-delivered.png')});
   await fs.writeFile(path.join(outputArtifacts,'scene-result.json'),JSON.stringify({
-    sceneAssetId:sceneAsset.id,sourceFrames:12,outputFrames:60,changedFirst:changedFirst.size,
+    sceneAssetId:sceneAsset.id,sourceFrames:31,outputFrames:60,changedFirst:changedFirst.size,
     changedLast:changedLast.size,motion,afterEnd:afterEnd.size,probe:sceneProbe,exported:sceneFinal,
     evidence:'Actual native WebView2 editable scene and same scene renderer frame stream, FFmpeg compositing, baseline comparison',
   },null,2));

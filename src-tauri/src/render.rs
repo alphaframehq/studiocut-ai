@@ -375,7 +375,8 @@ impl ExportManager {
         };
         let scene_sources = if let Some(lease) = scenes {
             lease.encode(cancel,|number,total|self.update(id,|s| {
-                s.disclosure=format!("Verifying lossless alpha scene stream {number}/{total} from live engine frames");
+                s.state="rendering".into();
+                s.disclosure=format!("Verified lossless 3D alpha chunk {number}/{total} from live engine frames. Scene chunks join without re-encoding.");
             }))?
         } else {
             crate::scene_frames::SceneSources::new()

@@ -228,7 +228,9 @@ impl SceneFrames {
             .lock()
             .map_err(|_| "Scene frame state unavailable")?;
         if !slot.as_ref().is_some_and(|s| s.plan.token == token) {
-            return Err("Unknown or consumed scene frame session".into());
+            // An export may already have consumed and cleaned this token.
+            // Never let a stale cancel mutate a different live session.
+            return Ok(());
         }
         *slot = None;
         Ok(())
@@ -356,109 +358,270 @@ impl SceneMaterialization {
     pub(crate) fn encode(
         &self,
         cancel: &AtomicBool,
-        mut on_asset: impl FnMut(usize, usize),
+        mut on_chunk: impl FnMut(usize, usize),
     ) -> Result<SceneSources, String> {
         let mut sources = BTreeMap::new();
-        let mut bytes = 0u64;
-        for (i, asset) in self.staged.plan.assets.iter().enumerate() {
+        let mut retained_bytes = 0u64;
+        let frame_limit = chunk_frames(self.staged.plan.fps);
+        let total_chunks = self
+            .staged
+            .plan
+            .assets
+            .iter()
+            .map(|a| a.frame_count.div_ceil(frame_limit) as usize)
+            .sum::<usize>();
+        let mut verified = 0usize;
+        for asset in &self.staged.plan.assets {
             if cancel.load(Ordering::SeqCst) {
                 return Err("3D rendering cancelled".into());
             }
-            on_asset(i + 1, self.staged.plan.assets.len());
             let dir = self
                 .staged
                 .directory
                 .path()
                 .join(asset.asset_id.to_string());
             let output = dir.join("frames.nut");
-            let remaining = MAX_ENCODED_BYTES.saturating_sub(bytes);
-            if remaining < 1024 * 1024 {
-                return Err("3D lossless cache budget exceeded".into());
+            let mut chunks = Vec::new();
+            let mut chunk_bytes = 0u64;
+            let mut config_hash: Option<String> = None;
+            let mut manifest = String::from("ffconcat version 1.0\n");
+            for first in (0..asset.frame_count).step_by(frame_limit as usize) {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("3D rendering cancelled".into());
+                }
+                let count = frame_limit.min(asset.frame_count - first);
+                let name = format!("chunk-{first:06}.nut");
+                let path = dir.join(&name);
+                let remaining = MAX_ENCODED_BYTES.saturating_sub(retained_bytes + chunk_bytes);
+                if remaining < 1024 * 1024 {
+                    return Err("3D lossless cache budget exceeded".into());
+                }
+                let mut cmd = Command::new(ffmpeg_path());
+                cmd.current_dir(&dir)
+                    .args([
+                        "-v",
+                        "error",
+                        "-nostdin",
+                        "-n",
+                        "-xerror",
+                        "-framerate",
+                        &self.staged.plan.fps.to_string(),
+                        "-start_number",
+                        &first.to_string(),
+                        "-start_number_range",
+                        "1",
+                        "-i",
+                        "%06d.png",
+                        "-map",
+                        "0:v:0",
+                        "-frames:v",
+                        &count.to_string(),
+                        "-an",
+                        "-c:v",
+                        "ffv1",
+                        "-level",
+                        "3",
+                        "-g",
+                        "1",
+                        "-threads",
+                        "2",
+                        "-pix_fmt",
+                        "bgra",
+                        "-fs",
+                        &remaining.to_string(),
+                    ])
+                    .arg(&path);
+                bounded_command(cmd, cancel, Duration::from_secs(180), 32768)?;
+                chunk_bytes = chunk_bytes
+                    .checked_add(fs::metadata(&path).map_err(|e| e.to_string())?.len())
+                    .ok_or("3D cache size overflow")?;
+                if retained_bytes + chunk_bytes > MAX_ENCODED_BYTES {
+                    return Err("3D lossless cache budget exceeded".into());
+                }
+                let hash = verify_cache(&path, &self.staged.plan, count, cancel)?;
+                if config_hash.as_ref().is_some_and(|h| h != &hash) {
+                    return Err(
+                        "3D scene chunks have incompatible lossless codec configurations".into(),
+                    );
+                }
+                config_hash = Some(hash);
+                // Full chunks align to an exact second or half second. A
+                // short final chunk has no following timestamp to offset.
+                manifest.push_str(&format!(
+                    "file {name}\nduration {:.8}\n",
+                    f64::from(count) / f64::from(self.staged.plan.fps)
+                ));
+                chunks.push(path);
+                // Delete only this verified source-frame interval in the
+                // private staging directory, releasing its PNG disk budget.
+                for frame in first..first + count {
+                    fs::remove_file(dir.join(format!("{frame:06}.png")))
+                        .map_err(|e| e.to_string())?;
+                }
+                verified += 1;
+                on_chunk(verified, total_chunks);
             }
-            let mut cmd = Command::new(ffmpeg_path());
-            cmd.current_dir(&dir)
-                .args([
-                    "-v",
-                    "error",
-                    "-nostdin",
-                    "-n",
-                    "-xerror",
-                    "-framerate",
-                    &self.staged.plan.fps.to_string(),
-                    "-start_number",
-                    "0",
-                    "-i",
-                    "%06d.png",
-                    "-map",
-                    "0:v:0",
-                    "-frames:v",
-                    &asset.frame_count.to_string(),
-                    "-an",
-                    "-c:v",
-                    "ffv1",
-                    "-level",
-                    "3",
-                    "-g",
-                    "1",
-                    "-threads",
-                    "2",
-                    "-pix_fmt",
-                    "bgra",
-                    "-fs",
-                    &remaining.to_string(),
-                ])
-                .arg(&output);
-            bounded_command(cmd, cancel, Duration::from_secs(600), 32768)?;
-            bytes = bytes
+            if cancel.load(Ordering::SeqCst) {
+                return Err("3D rendering cancelled".into());
+            }
+            if chunks.len() == 1 {
+                if output.exists() {
+                    return Err("Unexpected scene cache output already exists".into());
+                }
+                fs::rename(&chunks[0], &output).map_err(|e| e.to_string())?;
+            } else {
+                // Concat stream copy creates a transient second copy; keep
+                // both within the original peak 1 GiB encoded budget.
+                let remaining = MAX_ENCODED_BYTES.saturating_sub(retained_bytes + chunk_bytes);
+                if remaining < chunk_bytes {
+                    return Err(
+                        "3D lossless cache exceeds the peak budget during chunk assembly".into(),
+                    );
+                }
+                let manifest_path = dir.join("chunks.ffconcat");
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&manifest_path)
+                    .map_err(|e| e.to_string())?;
+                file.write_all(manifest.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                drop(file);
+                let mut cmd = Command::new(ffmpeg_path());
+                cmd.current_dir(&dir)
+                    .args([
+                        "-v",
+                        "error",
+                        "-nostdin",
+                        "-n",
+                        "-xerror",
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "1",
+                        "-i",
+                        "chunks.ffconcat",
+                        "-map",
+                        "0:v:0",
+                        "-an",
+                        "-c:v",
+                        "copy",
+                        "-fs",
+                        &remaining.to_string(),
+                    ])
+                    .arg(&output);
+                bounded_command(cmd, cancel, Duration::from_secs(180), 32768)?;
+                let output_bytes = fs::metadata(&output).map_err(|e| e.to_string())?.len();
+                if retained_bytes + chunk_bytes + output_bytes > MAX_ENCODED_BYTES {
+                    return Err(
+                        "3D lossless cache exceeds the peak budget during chunk assembly".into(),
+                    );
+                }
+                let hash = verify_cache(&output, &self.staged.plan, asset.frame_count, cancel)?;
+                if config_hash.as_ref() != Some(&hash) {
+                    return Err("Assembled 3D scene changed lossless codec configuration".into());
+                }
+                for path in chunks {
+                    fs::remove_file(path).map_err(|e| e.to_string())?;
+                }
+                fs::remove_file(manifest_path).map_err(|e| e.to_string())?;
+            }
+            retained_bytes = retained_bytes
                 .checked_add(fs::metadata(&output).map_err(|e| e.to_string())?.len())
                 .ok_or("3D cache size overflow")?;
-            if bytes > MAX_ENCODED_BYTES {
-                return Err("3D lossless cache budget exceeded".into());
-            }
-            let mut probe = Command::new(ffprobe_path());
-            probe
-                .args([
-                    "-v",
-                    "error",
-                    "-count_packets",
-                    "-show_streams",
-                    "-of",
-                    "json",
-                ])
-                .arg(&output);
-            let value: serde_json::Value = serde_json::from_slice(&bounded_command(
-                probe,
-                cancel,
-                Duration::from_secs(60),
-                262144,
-            )?)
-            .map_err(|e| e.to_string())?;
-            let streams = value["streams"]
-                .as_array()
-                .ok_or("3D scene probe missing streams")?;
-            if streams.len() != 1 {
-                return Err("3D scene cache must contain exactly one picture stream".into());
-            }
-            let stream = &streams[0];
-            if stream["codec_name"] != "ffv1"
-                || stream["pix_fmt"] != "bgra"
-                || stream["width"] != self.staged.plan.width
-                || stream["height"] != self.staged.plan.height
-                || stream["r_frame_rate"] != format!("{}/1", self.staged.plan.fps)
-                || stream["nb_read_packets"]
-                    .as_str()
-                    .and_then(|n| n.parse::<u32>().ok())
-                    != Some(asset.frame_count)
-            {
-                return Err("3D scene cache failed exact alpha, dimensions, frame rate or frame count validation".into());
-            }
-            // Retain only the verified lossless stream. The temp directory
-            // remains owned by the materialization through final export.
-            for frame in 0..asset.frame_count {
-                fs::remove_file(dir.join(format!("{frame:06}.png"))).map_err(|e| e.to_string())?;
-            }
             sources.insert(asset.asset_id, output);
         }
         Ok(sources)
+    }
+}
+/// Up to thirty frames per chunk. Supported frame rates divide these sizes
+/// into integer-second or half-second boundaries, making stream-copy concat
+/// offsets exact even in its microsecond-duration representation.
+fn chunk_frames(fps: u32) -> u32 {
+    if fps <= 30 {
+        fps
+    } else {
+        fps / 2
+    }
+}
+
+/// FFV1 g=1 produces an independent picture per packet. Verify exact count,
+/// BGRA alpha, codec configuration, and every packet's source-frame PTS.
+/// This catches missed, repeated or discontinuous frames at concat seams.
+fn verify_cache(
+    path: &Path,
+    plan: &SceneFramePlan,
+    frames: u32,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let mut probe = Command::new(ffprobe_path());
+    probe.args(["-v","error","-count_packets","-show_packets","-show_streams","-show_data_hash","sha256","-show_entries","stream=codec_name,pix_fmt,width,height,r_frame_rate,time_base,nb_read_packets,extradata_hash:packet=pts","-of","json"]).arg(path);
+    let value: serde_json::Value = serde_json::from_slice(&bounded_command(
+        probe,
+        cancel,
+        Duration::from_secs(60),
+        262144,
+    )?)
+    .map_err(|e| e.to_string())?;
+    let streams = value["streams"]
+        .as_array()
+        .ok_or("3D scene probe missing streams")?;
+    if streams.len() != 1 {
+        return Err("3D scene cache must contain exactly one picture stream".into());
+    }
+    let stream = &streams[0];
+    if stream["codec_name"] != "ffv1"
+        || stream["pix_fmt"] != "bgra"
+        || stream["width"] != plan.width
+        || stream["height"] != plan.height
+        || stream["r_frame_rate"] != format!("{}/1", plan.fps)
+        || stream["nb_read_packets"]
+            .as_str()
+            .and_then(|n| n.parse::<u32>().ok())
+            != Some(frames)
+    {
+        return Err(
+            "3D scene cache failed exact alpha, dimensions, frame rate or frame count validation"
+                .into(),
+        );
+    }
+    let (num, den) = stream["time_base"]
+        .as_str()
+        .and_then(|s| s.split_once('/'))
+        .and_then(|(a, b)| Some((a.parse::<i64>().ok()?, b.parse::<i64>().ok()?)))
+        .filter(|(a, b)| *a > 0 && *a <= 1_000_000_000 && *b > 0 && *b <= 1_000_000_000)
+        .ok_or("3D scene cache time base missing")?;
+    let packets = value["packets"]
+        .as_array()
+        .ok_or("3D scene cache packet timestamps missing")?;
+    if packets.len() != frames as usize
+        || packets.iter().enumerate().any(|(i, p)| {
+            p["pts"].as_i64().is_none_or(|pts| {
+                i128::from(pts) * i128::from(num) * i128::from(plan.fps)
+                    != (i as i128) * i128::from(den)
+            })
+        })
+    {
+        return Err(
+            "3D scene cache contains a dropped, repeated or discontinuous source frame".into(),
+        );
+    }
+    stream["extradata_hash"]
+        .as_str()
+        .filter(|s| s.starts_with("SHA256:"))
+        .map(str::to_owned)
+        .ok_or("3D scene lossless codec configuration hash missing".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn chunk_boundary_is_integral_microsecond_at_every_supported_frame_rate() {
+        for fps in [24, 25, 30, 50, 60] {
+            let frames = chunk_frames(fps);
+            assert!((1..=30).contains(&frames));
+            assert_eq!(u64::from(frames) * 1_000_000 % u64::from(fps), 0);
+        }
     }
 }
