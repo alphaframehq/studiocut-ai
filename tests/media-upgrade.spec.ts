@@ -54,11 +54,23 @@ test('program monitor composites upper track with opacity and exports mute order
   await expect(layers).toHaveCount(1);
   await expect(layers.first()).toHaveAttribute('data-track','Base');
 });
-test('export preflight exposes and blocks a cut above the decoder budget', async ({page}) => {
+test('export preflight plans long-form hard cuts above the decoder budget', async ({page}) => {
   const asset=imageAsset(2,'still.png',100);
   await open(page,project([asset],[track(3,'Picture',Array.from({length:129},(_,i)=>clip(100+i,2,i*25)))]));
   await page.getByRole('button',{name:'Export',exact:true}).click();
-  await expect(page.getByLabel('Render preflight')).toContainText('129 / 128 active media clips');
-  await expect(page.getByLabel('Render preflight')).toContainText('exceeds the current 128-entry decoder budget');
+  await expect(page.getByLabel('Render preflight')).toContainText('129 active media clips');
+  await expect(page.getByLabel('Render preflight')).toContainText('5 bounded lossless ranges');
+  // Browser cannot start a native render, but correct frame rate is accepted.
   await expect(page.getByRole('button',{name:'Start export',exact:true})).toBeDisabled();
+  await page.getByRole('combobox',{name:'Frame rate'}).selectOption('30');
+  await expect(page.getByLabel('Render preflight')).toContainText('requires the project frame rate');
+});
+test('long-form preflight refuses a continuous layer spanning all cut boundaries', async ({page}) => {
+  const asset=imageAsset(2,'still.png',100);
+  await open(page,project([asset],[
+    track(3,'Picture',Array.from({length:129},(_,i)=>clip(100+i,2,i*25))),
+    track(4,'Continuous layer',[{...clip(500,2),duration:129*25}])
+  ]));
+  await page.getByRole('button',{name:'Export',exact:true}).click();
+  await expect(page.getByLabel('Render preflight')).toContainText('without a safe cut between them');
 });

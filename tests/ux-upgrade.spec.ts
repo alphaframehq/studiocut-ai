@@ -173,3 +173,14 @@ test('multi-select moves and deletes linked groups atomically, guards locks and 
   await page.getByRole('button',{name:'Undo',exact:true}).click();
   cut=await downloadCut(page); expect(cut.tracks.flatMap((t:any)=>t.clips).map((c:any)=>c.start)).toEqual([0,100,200,0,100,200]);
 });
+
+test('source monitor dismisses on project navigation without modifying timeline', async ({page}) => {
+  await page.goto('/');
+  await page.getByLabel('Open project file').setInputFiles({name:'test.studiocut',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(fixture))});
+  await page.getByRole('button',{name:'Open source monitor'}).click();
+  await expect(page.getByRole('dialog',{name:'Source monitor'})).toBeVisible();
+  await page.evaluate(() => { location.hash='/director'; });
+  await expect(page.getByRole('dialog',{name:'Source monitor'})).toHaveCount(0);
+  await expect(page.getByRole('link',{name:'AI Director'})).toHaveAttribute('aria-current','page');
+  expect((await downloadCut(page)).revision).toBe(0);
+});

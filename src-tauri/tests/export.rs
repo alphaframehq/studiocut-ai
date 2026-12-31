@@ -571,3 +571,201 @@ fn vertical_and_square_exports_render_native_canvases() {
     assert_eq!(result.state, "completed", "{result:?}");
     assert_eq!(probe_dimensions(&portrait), (1080, 1920));
 }
+
+#[test]
+fn long_form_export_preserves_picture_and_audio_across_bounded_ranges() {
+    let root = tempfile::tempdir().unwrap();
+    let mut project = create_project("Bounded hard cuts".into(), 1080, 1080, 30).unwrap();
+    project.schema_version = 6;
+    // Exactly 44 periods per 3-frame shot at 30 fps. Consecutive shots
+    // alternate colour but reuse the same phase-aligned test tone.
+    for color in ["red", "blue"] {
+        let path = root.path().join(format!("{color}.mov"));
+        assert!(Command::new(ffmpeg_path())
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={color}:s=32x32:r=30:d=0.2"),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.2",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "pcm_s16le",
+                "-shortest"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        project
+            .assets
+            .push(import_media(&root.path().join("cache"), &path).unwrap());
+    }
+    let mut video = Track {
+        id: Uuid::new_v4(),
+        name: "Picture".into(),
+        kind: "video".into(),
+        muted: false,
+        solo: false,
+        locked: false,
+        clips: vec![],
+    };
+    let mut audio = Track {
+        id: Uuid::new_v4(),
+        name: "Sound".into(),
+        kind: "audio".into(),
+        muted: false,
+        solo: false,
+        locked: false,
+        clips: vec![],
+    };
+    for shot in 0..65u32 {
+        let clip = Clip {
+            id: Uuid::new_v4(),
+            asset_id: project.assets[shot as usize % 2].id,
+            link_id: Some(Uuid::new_v4()),
+            start: shot * 3,
+            source_in: 0,
+            duration: 3,
+            caption: None,
+            effects: None,
+        };
+        let mut sound = clip.clone();
+        sound.id = Uuid::new_v4();
+        video.clips.push(clip);
+        audio.clips.push(sound);
+    }
+    project.tracks.extend([video, audio]);
+    project.validate().unwrap();
+    let settings = ExportSettings {
+        aspect: "square".into(),
+        ..settings()
+    };
+    // The individual graph guard remains intact.
+    assert!(compile(&project, &settings).unwrap_err().contains("128"));
+    let manager = ExportManager::default();
+    // Segment mode refuses FPS conversion before enqueuing work.
+    let mut wrong = settings.clone();
+    wrong.fps = 25;
+    assert!(manager
+        .start(project.clone(), root.path().join("wrong.mp4"), wrong)
+        .unwrap_err()
+        .contains("project frame rate"));
+    let mut duck = project.clone();
+    duck.tracks[1].clips[0].effects = Some(Effects {
+        finishing: Some(Finishing {
+            role: "music".into(),
+            auto_duck: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert!(manager
+        .start(duck, root.path().join("duck.mp4"), settings.clone())
+        .unwrap_err()
+        .contains("sidechain ducking"));
+    let mut bridged = project.clone();
+    let mut still = bridged.assets[0].clone();
+    still.id = Uuid::new_v4();
+    still.kind = "image".into();
+    still.duration = None;
+    still.audio_stream = None;
+    bridged.assets.push(still.clone());
+    bridged.tracks.push(Track {
+        id: Uuid::new_v4(),
+        name: "Continuous overlay".into(),
+        kind: "video".into(),
+        muted: false,
+        solo: false,
+        locked: false,
+        clips: vec![Clip {
+            id: Uuid::new_v4(),
+            asset_id: still.id,
+            link_id: None,
+            start: 0,
+            source_in: 0,
+            duration: 195,
+            caption: None,
+            effects: None,
+        }],
+    });
+    assert!(manager
+        .start(bridged, root.path().join("bridged.mp4"), settings.clone())
+        .unwrap_err()
+        .contains("no safe cut"));
+    let output = root.path().join("long.mp4");
+    let initial = manager.start(project, output.clone(), settings).unwrap();
+    let result = wait(&manager, initial.id);
+    assert_eq!(result.state, "completed", "{result:?}");
+    assert!(
+        result.disclosure.contains("5 bounded lossless ranges"),
+        "{result:?}"
+    );
+    let picture = Command::new(ffmpeg_path())
+        .args(["-v", "error", "-i"])
+        .arg(&output)
+        .args([
+            "-an",
+            "-vf",
+            "scale=1:1",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(picture.status.success(), "{:?}", picture.stderr);
+    assert_eq!(picture.stdout.len(), 195 * 3, "exact picture frame count");
+    for (frame, rgb) in picture.stdout.chunks_exact(3).enumerate() {
+        let red = frame / 3 % 2 == 0;
+        assert!(
+            if red {
+                rgb[0] > 160 && rgb[2] < 80
+            } else {
+                rgb[2] > 160 && rgb[0] < 80
+            },
+            "wrong picture at frame {frame}: {rgb:?}"
+        );
+    }
+    let sound = Command::new(ffmpeg_path())
+        .args(["-v", "error", "-i"])
+        .arg(&output)
+        .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"])
+        .output()
+        .unwrap();
+    assert!(sound.status.success(), "{:?}", sound.stderr);
+    let samples: Vec<f32> = sound
+        .stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    // AAC may pad the last packet. Every planned seam must remain audible
+    // with no silent gap or dropped shot; the output validator checks length.
+    assert!(samples.len() >= 195 * 1600);
+    for boundary in [48, 96, 144, 192] {
+        let center = boundary as usize * 1600;
+        for offset in [-480isize, 0, 480] {
+            let start = center.checked_add_signed(offset).unwrap();
+            let rms = (samples[start..start + 480]
+                .iter()
+                .map(|s| s * s)
+                .sum::<f32>()
+                / 480.0)
+                .sqrt();
+            assert!(rms > 0.02, "Audio dropout near frame {boundary}: {rms}");
+        }
+    }
+}

@@ -73,7 +73,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
   })();
   const faceTrackCount = Object.keys(exportFaceTracks).length;
   const [connectionError, setConnectionError] = useState('');
-  const preflight = project ? renderPreflight(project) : null;
+  const preflight = project ? renderPreflight(project, fps) : null;
   const hasClips = !!preflight?.activeMediaClips;
   function matchCanvas() {
     if (!project) return;
@@ -190,7 +190,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
           </p>
         )}
         {preflight && <section aria-label="Render preflight">
-          <p>{preflight.activeMediaClips} / {preflight.limit} active media clips · {preflight.durationSeconds.toFixed(1)} seconds · {preflight.videoClips} picture + {preflight.audioClips} audio entries.</p>
+          <p>{preflight.activeMediaClips} active media clips · {preflight.limit} decoder budget per range · {preflight.durationSeconds.toFixed(1)} seconds · {preflight.videoClips} picture + {preflight.audioClips} audio entries.</p>
           {preflight.error && <p className="finish-warning" role="alert">{preflight.error}</p>}
           {preflight.warning && <p className="finish-warning">{preflight.warning}</p>}
         </section>}

@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+mod segments;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,6 +139,7 @@ impl ExportManager {
         if project.tracks.iter().all(|t| t.clips.is_empty()) {
             return Err("Add clips before exporting".into());
         }
+        segments::plan(&project, settings.fps)?;
         let mut guard = self.job.lock().map_err(|e| e.to_string())?;
         if guard.as_ref().is_some_and(|j| j.snapshot.active()) {
             return Err("An export is already running".into());
@@ -282,11 +284,26 @@ impl ExportManager {
         }) {
             crate::media::verified_source(asset)?;
         }
-        let compiled = filtergraph::compile_with_media_root(project, settings, media_root)?;
-        for (name, text) in &compiled.resources {
-            fs::write(root.join(name), text).map_err(|e| e.to_string())?;
-        }
-        fs::write(root.join("graph.txt"), &compiled.graph).map_err(|e| e.to_string())?;
+        let ranges = segments::plan(project, settings.fps)?;
+        let duration =
+            ranges.last().ok_or("Empty render plan")?.end as f64 / project.settings.fps as f64;
+        let segmented = ranges.len() > 1;
+        let (inputs, proxy_clips, total_clips) = if segmented {
+            self.update(id, |s| {
+                s.state = "rendering".into();
+                s.disclosure = format!("Rendering {} bounded ranges to lossless temporary picture/PCM. Final video and audio encode runs once.", ranges.len());
+            });
+            self.render_sections(
+                id, project, settings, media_root, root, &ranges, duration, cancel,
+            )?
+        } else {
+            let compiled = filtergraph::compile_with_media_root(project, settings, media_root)?;
+            for (name, text) in &compiled.resources {
+                fs::write(root.join(name), text).map_err(|e| e.to_string())?;
+            }
+            fs::write(root.join("graph.txt"), &compiled.graph).map_err(|e| e.to_string())?;
+            (compiled.inputs, compiled.proxy_clips, compiled.total_clips)
+        };
         let candidates: Vec<&str> = if settings.encoder == "auto" {
             vec![
                 "h264_nvenc",
@@ -336,10 +353,10 @@ impl ExportManager {
         let encoder = selected
             .ok_or("No working encoder, including libx264. Install a compatible FFmpeg build.")?;
         let proxy_note = if settings.use_proxy {
-            if compiled.proxy_clips > 0 {
+            if proxy_clips > 0 {
                 format!(
                     " Export is using 540p proxy files for {} of {} clips; the remaining clips use original media. Proxy footage is lower resolution than the originals.",
-                    compiled.proxy_clips, compiled.total_clips
+                    proxy_clips, total_clips
                 )
             } else {
                 " Proxy export was requested but no ready proxies were found; all clips use original media.".to_string()
@@ -355,6 +372,9 @@ impl ExportManager {
             } else {
                 format!("Export encoder: {encoder}.{proxy_note}")
             };
+            if segmented {
+                s.disclosure.push_str(&format!(" Assembling {} bounded lossless ranges with continuous master limiter and one final encode.", ranges.len()));
+            }
         });
         let temporary = root.join(format!("output.{}", settings.container));
         let filter_complex = filter_complex_file_args();
@@ -370,7 +390,7 @@ impl ExportManager {
                 "-filter_complex_threads",
                 "1",
             ])
-            .args(&compiled.inputs)
+            .args(&inputs)
             .args(filter_complex)
             .args([
                 "-map", "[vout]", "-map", "[aout]", "-c:v", &encoder, "-threads", "2", "-pix_fmt",
@@ -393,7 +413,7 @@ impl ExportManager {
                 "-ac",
                 "2",
                 "-t",
-                &format!("{:.8}", compiled.duration),
+                &format!("{duration:.8}"),
                 "-r",
                 &settings.fps.to_string(),
                 "-movflags",
@@ -407,59 +427,16 @@ impl ExportManager {
             .arg(&temporary)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("Cannot launch FFmpeg: {e}"))?;
-        let stdout = child.stdout.take().ok_or("Missing progress pipe")?;
-        let stderr = child.stderr.take().ok_or("Missing diagnostics pipe")?;
-        let manager = self.clone();
-        let duration = compiled.duration;
-        let progress = thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut buffer = Vec::new();
-            loop {
-                buffer.clear();
-                let read = reader.by_ref().take(4097).read_until(b'\n', &mut buffer);
-                if !matches!(read,Ok(n) if n>0) || buffer.len() > 4096 {
-                    break;
-                }
-                if let Ok(line) = std::str::from_utf8(&buffer) {
-                    if let Some(value) = parse_progress(line, duration) {
-                        manager.update(id, |s| s.progress = s.progress.max(value));
-                    }
-                }
-            }
-        });
-        let errors = thread::spawn(move || bounded_drain(stderr, 65536));
-        let started = Instant::now();
-        let status = loop {
-            if cancel.load(Ordering::SeqCst) || started.elapsed() > Duration::from_secs(86400) {
-                let _ = child.kill();
-                break child.wait();
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => thread::sleep(Duration::from_millis(25)),
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(e);
-                }
-            }
-        };
-        let _ = progress.join();
-        let diagnostics = errors.join().unwrap_or_default();
-        if cancel.load(Ordering::SeqCst) {
-            return Err("Export cancelled; temporary files removed".into());
-        }
-        if !status.map_err(|e| e.to_string())?.success() {
-            return Err(format!(
-                "FFmpeg export failed: {}",
-                String::from_utf8_lossy(&diagnostics)
-            ));
-        }
+        self.run_render_process(
+            id,
+            command,
+            duration,
+            if segmented { 0.65 } else { 0.0 },
+            if segmented { 0.34 } else { 1.0 },
+            cancel,
+        )?;
         self.update(id, |s| s.state = "validating".into());
-        validate_output(&temporary, settings, compiled.duration, cancel)?;
+        validate_output(&temporary, settings, duration, cancel)?;
         // Report actual delivered audio, not the selected source clip. This is
         // advisory QC: a missing loudnorm filter or time budget must not lose
         // a successfully verified render. Cancellation still prevents publish.
@@ -492,7 +469,228 @@ impl ExportManager {
         job.channel.publish(job.snapshot.clone());
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
+    fn render_sections(
+        &self,
+        id: Uuid,
+        project: &Project,
+        settings: &ExportSettings,
+        media_root: Option<&Path>,
+        root: &Path,
+        ranges: &[std::ops::Range<u32>],
+        duration: f64,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<String>, usize, usize), String> {
+        let mut manifest = String::from("ffconcat version 1.0\n");
+        let mut proxy_count = 0;
+        let mut total_count = 0;
+        let fps = project.settings.fps as f64;
+        let filter_complex = filter_complex_file_args();
+        for (number, range) in ranges.iter().enumerate() {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Export cancelled".into());
+            }
+            let section = segments::section(project, range);
+            let frames = range.end - range.start;
+            let compiled = filtergraph::compile_section(&section, settings, media_root, frames)?;
+            proxy_count += compiled.proxy_clips;
+            total_count += compiled.total_clips;
+            for (name, text) in &compiled.resources {
+                fs::write(root.join(name), text).map_err(|e| e.to_string())?;
+            }
+            fs::write(root.join("graph.txt"), &compiled.graph).map_err(|e| e.to_string())?;
+            let name = format!("range-{number:04}.nut");
+            self.update(id, |s| s.disclosure = format!("Rendering range {} of {} ({} media entries). Lossless temporary files stay local and require disk space.", number+1, ranges.len(), compiled.total_clips));
+            let mut command = Command::new(ffmpeg_path());
+            command
+                .current_dir(root)
+                .args([
+                    "-hide_banner",
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-n",
+                    "-filter_complex_threads",
+                    "1",
+                ])
+                .args(&compiled.inputs)
+                .args(filter_complex)
+                .args([
+                    "-map",
+                    "[vout]",
+                    "-map",
+                    "[aout]",
+                    "-c:v",
+                    "ffv1",
+                    "-level",
+                    "3",
+                    "-g",
+                    "1",
+                    "-threads",
+                    "2",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "pcm_f32le",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-t",
+                    &format!("{:.8}", compiled.duration),
+                    "-r",
+                    &settings.fps.to_string(),
+                    "-progress",
+                    "pipe:1",
+                    "-stats_period",
+                    "0.1",
+                    "-nostats",
+                ])
+                .arg(&name)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            self.run_render_process(
+                id,
+                command,
+                compiled.duration,
+                0.65 * range.start as f64 / fps / duration,
+                0.65 * compiled.duration / duration,
+                cancel,
+            )?;
+            validate_lossless_range(&root.join(&name), frames, settings.fps, cancel)?;
+            // NUT stores exact PCM sample and CFR picture timestamps. Supply
+            // the planned duration rather than trusting rounded probe totals.
+            manifest.push_str(&format!("file {name}\nduration {:.8}\n", compiled.duration));
+        }
+        fs::write(root.join("ranges.ffconcat"), manifest).map_err(|e| e.to_string())?;
+        // Concatenation demuxes ranges one at a time. Rebuild exact clocks from
+        // decoded frame/sample counts and run the shared master limiter once.
+        // Do not concatenate independently encoded AAC, which adds priming at
+        // every seam.
+        fs::write(root.join("graph.txt"), format!(
+            "[0:v:0]setpts=N/({fps}*TB)[vout];[0:a:0]asetpts=N/SR/TB,alimiter=limit=0.95:level=0:latency=1,apad,atrim=duration={duration:.8}[aout]"
+        )).map_err(|e| e.to_string())?;
+        Ok((
+            vec![
+                "-f".into(),
+                "concat".into(),
+                "-safe".into(),
+                "1".into(),
+                "-i".into(),
+                "ranges.ffconcat".into(),
+            ],
+            proxy_count,
+            total_count,
+        ))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn run_render_process(
+        &self,
+        id: Uuid,
+        mut command: Command,
+        duration: f64,
+        offset: f64,
+        weight: f64,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("Cannot launch FFmpeg: {e}"))?;
+        let stdout = child.stdout.take().ok_or("Missing progress pipe")?;
+        let stderr = child.stderr.take().ok_or("Missing diagnostics pipe")?;
+        let manager = self.clone();
+        let progress = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut buffer = Vec::new();
+            loop {
+                buffer.clear();
+                let read = reader.by_ref().take(4097).read_until(b'\n', &mut buffer);
+                if !matches!(read,Ok(n) if n>0) || buffer.len() > 4096 {
+                    break;
+                }
+                if let Ok(line) = std::str::from_utf8(&buffer) {
+                    if let Some(value) = parse_progress(line, duration) {
+                        manager
+                            .update(id, |s| s.progress = s.progress.max(offset + value * weight));
+                    }
+                }
+            }
+        });
+        let errors = thread::spawn(move || bounded_drain(stderr, 65536));
+        let started = Instant::now();
+        let status = loop {
+            if cancel.load(Ordering::SeqCst) || started.elapsed() > Duration::from_secs(86400) {
+                let _ = child.kill();
+                break child.wait();
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(e);
+                }
+            }
+        };
+        let _ = progress.join();
+        let diagnostics = errors.join().unwrap_or_default();
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Export cancelled; temporary files removed".into());
+        }
+        if !status.map_err(|e| e.to_string())?.success() {
+            return Err(format!(
+                "FFmpeg export failed: {}",
+                String::from_utf8_lossy(&diagnostics)
+            ));
+        }
+        Ok(())
+    }
 }
+/// Verify the intermediate before assembly. FFV1 contributes one picture per
+/// packet and 32-bit stereo PCM contributes precisely eight bytes per sample.
+/// Reject a short or long range rather than synthesising missing frames/sound.
+fn validate_lossless_range(
+    path: &Path,
+    frames: u32,
+    fps: u32,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut cmd = Command::new(ffprobe_path());
+    cmd.args([
+        "-v",
+        "error",
+        "-show_packets",
+        "-show_entries",
+        "packet=stream_index,size",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(path);
+    // 6h of 48kHz audio packets at ordinary PCM packet size fits this bound.
+    // A corrupt or unusually fragmented intermediate fails closed.
+    let bytes = bounded_command(cmd, cancel, Duration::from_secs(3600), 32 * 1024 * 1024)?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    let mut picture = 0u64;
+    let mut pcm_bytes = 0u64;
+    for line in text.lines() {
+        let (index, size) = line.split_once(',').ok_or("Malformed range probe packet")?;
+        let size: u64 = size.parse().map_err(|_| "Invalid range packet size")?;
+        match index {
+            "0" if size > 0 => picture += 1,
+            "1" if size > 0 && size % 8 == 0 => {
+                pcm_bytes = pcm_bytes.checked_add(size).ok_or("PCM size overflow")?
+            }
+            _ => return Err("Unexpected range packet".into()),
+        }
+    }
+    let expected_samples = u64::from(frames) * 48_000 / u64::from(fps);
+    if picture != u64::from(frames) || pcm_bytes / 8 != expected_samples {
+        return Err(format!("Range verification failed: {picture}/{frames} picture frames, {}/{expected_samples} PCM samples",pcm_bytes/8));
+    }
+    Ok(())
+}
+
 fn bounded_drain(mut reader: impl Read, limit: usize) -> Vec<u8> {
     let mut result = Vec::new();
     let mut buffer = [0; 8192];

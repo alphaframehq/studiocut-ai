@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { Asset } from './project';
 import { mediaUrl } from './playback';
 import { sourceFrameLimit } from './timeline';
@@ -30,8 +30,14 @@ export function SourceMonitor({ asset, close }: { asset: Asset; close: () => voi
     useProject.setState({playing:false});
     dialog.current?.showModal();
     const refresh = () => setAttachmentVersion(v => v + 1);
+    const onNavigate = () => { media.current?.pause(); close(); };
     window.addEventListener('studiocut-media-attached', refresh);
-    return () => { window.removeEventListener('studiocut-media-attached', refresh); };
+    window.addEventListener('hashchange', onNavigate);
+    return () => {
+      media.current?.pause();
+      window.removeEventListener('studiocut-media-attached', refresh);
+      window.removeEventListener('hashchange', onNavigate);
+    };
   }, []);
   useEffect(() => {
     let active = true;
@@ -84,11 +90,14 @@ export function SourceMonitor({ asset, close }: { asset: Asset; close: () => voi
     if (result.project?.id === opened.current.id && result.project.revision !== opened.current.revision && !result.error) close();
     else setError(result.error || 'The timeline did not change. Try again.');
   }
-  const bindMedia = (element: HTMLMediaElement | null) => { media.current = element; };
+  const bindMedia = useCallback((element: HTMLMediaElement | null) => {
+    if (media.current && media.current !== element) media.current.pause();
+    media.current = element;
+  }, []);
   const mediaEvents = {
     onTimeUpdate: (event: React.SyntheticEvent<HTMLMediaElement>) => setAt(Math.min(limit, Math.max(0, Math.floor(event.currentTarget.currentTime * fps + 1e-6)))),
     onPlay: () => setPlaying(true), onPause: () => setPlaying(false), onEnded: () => setPlaying(false),
-    onLoadedMetadata: (event: React.SyntheticEvent<HTMLMediaElement>) => { event.currentTarget.currentTime = Math.min(event.currentTarget.duration, at/fps); },
+    onLoadedMetadata: (event: React.SyntheticEvent<HTMLMediaElement>) => { event.currentTarget.currentTime = Math.min(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration : at/fps, at/fps); },
     onError: () => { setSourceError('This media could not be played by the source monitor. Mark using verified source metadata or reattach an original with a supported codec.'); setPlaying(false); },
   };
   return <dialog className="source-monitor" ref={dialog} aria-label="Source monitor" onKeyDown={key} onCancel={event => { event.preventDefault(); if (!submitting) close(); }} onClose={close}>

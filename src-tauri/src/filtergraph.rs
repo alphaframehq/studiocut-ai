@@ -328,6 +328,27 @@ pub fn compile_with_media_root(
     settings: &ExportSettings,
     media_root: Option<&Path>,
 ) -> Result<Compiled, String> {
+    compile_graph(project, settings, media_root, None, true)
+}
+
+/// Render-only section: preserve silent/black gaps and defer the master limiter
+/// until the assembled PCM stream, preventing discontinuities across cuts.
+pub(crate) fn compile_section(
+    project: &Project,
+    settings: &ExportSettings,
+    media_root: Option<&Path>,
+    frames: u32,
+) -> Result<Compiled, String> {
+    compile_graph(project, settings, media_root, Some(frames), false)
+}
+
+fn compile_graph(
+    project: &Project,
+    settings: &ExportSettings,
+    media_root: Option<&Path>,
+    frames: Option<u32>,
+    master: bool,
+) -> Result<Compiled, String> {
     project.validate()?;
     settings.validate()?;
     let end = project
@@ -337,6 +358,11 @@ pub fn compile_with_media_root(
         .map(|c| c.start + c.duration)
         .max()
         .unwrap_or(0);
+    let end = match frames {
+        Some(frames) if frames >= end => frames,
+        Some(_) => return Err("Section duration truncates a clip".into()),
+        None => end,
+    };
     if end == 0 {
         return Err("Add clips before exporting".into());
     }
@@ -651,8 +677,13 @@ pub fn compile_with_media_root(
             ordinary.len()
         ));
     }
+    let master_filter = if master {
+        "alimiter=limit=0.95:level=0:latency=1,"
+    } else {
+        ""
+    };
     nodes.push(format!(
-        "[mixed]alimiter=limit=0.95:level=0:latency=1,apad,atrim=duration={}[aout]",
+        "[mixed]{master_filter}apad,atrim=duration={}[aout]",
         number(duration)
     ));
     if project
