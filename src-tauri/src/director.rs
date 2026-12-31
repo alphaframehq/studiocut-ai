@@ -23,6 +23,10 @@ pub struct Config {
     pub max_tokens: u32,
 }
 impl Config {
+    fn astra(&self) -> bool {
+        self.provider == Provider::Openai && self.model == "gpt-6.3-astra"
+    }
+
     pub fn url(&self) -> Result<reqwest::Url, String> {
         if self.model.is_empty()
             || self.model.len() > 200
@@ -31,6 +35,7 @@ impl Config {
             return Err("Model and 256–8192 output tokens required".into());
         }
         let base = match self.provider {
+            Provider::Openai if self.astra() => "https://api.openai.com/v1/responses".to_owned(),
             Provider::Openai => "https://api.openai.com/v1/chat/completions".to_owned(),
             Provider::Claude => "https://api.anthropic.com/v1/messages".into(),
             Provider::Gemini => format!(
@@ -181,9 +186,12 @@ const OPENAI_VISION_PREFIXES: [&str; 5] =
 pub fn model_supports_vision(provider: Provider, model: &str) -> bool {
     let lower = model.trim().to_lowercase();
     match provider {
-        Provider::Openai => OPENAI_VISION_PREFIXES
-            .iter()
-            .any(|prefix| lower.starts_with(prefix)),
+        Provider::Openai => {
+            lower == "gpt-6.3-astra"
+                || OPENAI_VISION_PREFIXES
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix))
+        }
         Provider::Gemini => lower.starts_with("gemini-") && !lower.contains("embedding"),
         _ => false,
     }
@@ -804,6 +812,14 @@ pub fn request_body_with_frames(config: &Config, prompt: &str, frames: &[VisionF
         return request_body(config, prompt);
     }
     let mut body = request_body(config, prompt);
+    if config.astra() {
+        let mut content = vec![json!({"type": "input_text", "text": prompt})];
+        for frame in frames {
+            content.push(json!({"type": "input_image", "image_url": frame.data_url}));
+        }
+        body["input"] = json!([{"role":"user","content":content}]);
+        return body;
+    }
     match config.provider {
         Provider::Openai | Provider::Groq | Provider::Openrouter | Provider::Compatible => {
             let mut content = vec![json!({"type": "text", "text": prompt})];
@@ -835,6 +851,16 @@ pub fn request_body_with_frames(config: &Config, prompt: &str, frames: &[VisionF
 pub fn redact_vision_body(body: &Value) -> Value {
     const PLACEHOLDER: &str = "[vision frame omitted from trace]";
     let mut redacted = body.clone();
+    if let Some(parts) = redacted
+        .pointer_mut("/input/0/content")
+        .and_then(Value::as_array_mut)
+    {
+        for part in parts {
+            if part["type"] == "input_image" {
+                part["image_url"] = Value::String(PLACEHOLDER.into());
+            }
+        }
+    }
     if let Some(messages) = redacted.get_mut("messages").and_then(Value::as_array_mut) {
         for message in messages {
             if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
@@ -958,6 +984,12 @@ pub fn request_body(config: &Config, prompt: &str) -> Value {
         "{PROMPT}\nEDL JSON schema: {}",
         serde_json::to_string(&schema).unwrap()
     );
+    if config.astra() {
+        return json!({
+            "model":config.model,"instructions":system,"input":prompt,
+            "store":false,"max_output_tokens":config.max_tokens,"text":{"format":{"type":"json_object"}}
+        });
+    }
     match config.provider {
         Provider::Claude => {
             json!({"model":config.model,"max_tokens":config.max_tokens,"system":system,"messages":[{"role":"user","content":prompt}]})
@@ -979,6 +1011,12 @@ pub fn request_body(config: &Config, prompt: &str) -> Value {
 /// Titles mode: same provider body shapes as [`request_body`] but without
 /// the EDL JSON schema — the model answers in plain text.
 pub fn titles_body(config: &Config, prompt: &str) -> Value {
+    if config.astra() {
+        return json!({
+            "model":config.model,"instructions":TITLES_SYSTEM,"input":prompt,
+            "store":false,"max_output_tokens":config.max_tokens
+        });
+    }
     match config.provider {
         Provider::Claude => {
             json!({"model":config.model,"max_tokens":config.max_tokens,"system":TITLES_SYSTEM,"messages":[{"role":"user","content":prompt}]})
@@ -998,6 +1036,25 @@ pub fn titles_body(config: &Config, prompt: &str) -> Value {
     }
 }
 pub fn extract(provider: Provider, value: &Value) -> Result<String, String> {
+    if provider == Provider::Openai && value.get("output").is_some() {
+        if value["status"] != "completed" {
+            return Err("Astra response incomplete. Shorten the brief or reduce the scope.".into());
+        }
+        let mut result = String::new();
+        for item in value["output"].as_array().into_iter().flatten() {
+            if item["type"] == "message" {
+                for part in item["content"].as_array().into_iter().flatten() {
+                    if part["type"] == "output_text" {
+                        result.push_str(part["text"].as_str().unwrap_or_default());
+                    }
+                }
+            }
+        }
+        if result.trim().is_empty() {
+            return Err("Astra returned no proposal".into());
+        }
+        return Ok(result);
+    }
     let text = match provider {
         Provider::Claude => value.pointer("/content/0/text"),
         Provider::Gemini | Provider::Vertex => value.pointer("/candidates/0/content/parts/0/text"),
@@ -1173,6 +1230,26 @@ impl Director {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn astra_uses_responses_with_optional_frames_and_no_storage() {
+        let config = Config {
+            provider: Provider::Openai,
+            model: "gpt-6.3-astra".into(),
+            endpoint: String::new(),
+            max_tokens: 4096,
+        };
+        assert_eq!(config.url().unwrap().path(), "/v1/responses");
+        assert!(model_supports_vision(config.provider, &config.model));
+        let body = request_body(&config, "edit");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["text"]["format"]["type"], "json_object");
+        assert!(titles_body(&config, "ideas").get("text").is_none());
+        let response = json!({"status":"completed","output":[{"type":"reasoning"},
+            {"type":"message","content":[{"type":"output_text","text":"cut"}]}]});
+        assert_eq!(extract(config.provider, &response).unwrap(), "cut");
+        assert!(extract(config.provider, &json!({"output":[]})).is_err());
+    }
+
     #[test]
     fn models_endpoint_derivation_and_https_rules() {
         let (url, auth) = director_models_endpoint("openai", "").unwrap();

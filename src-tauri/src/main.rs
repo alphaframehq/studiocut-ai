@@ -47,6 +47,47 @@ struct AiState {
     director: studiocut_ai::director::Director,
 }
 
+/// Only a single-use Live session token enters the WebView.
+#[tauri::command]
+async fn gemini_live_token(
+    app: tauri::AppHandle,
+    config: studiocut_ai::director::Config,
+    consent: bool,
+) -> Result<String, String> {
+    use studiocut_ai::credentials::Provider;
+    use tauri::Manager;
+    license_gate(&app)?;
+    if !consent || config.provider != Provider::Gemini {
+        return Err("Select Gemini and approve the Live session first".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let ai = app.state::<AiState>();
+        let key = ai.credentials.get(Provider::Gemini, &config.scope()?)?;
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| "Live client unavailable")?;
+        let response = client
+            .post("https://generativelanguage.googleapis.com/v1beta/auth_tokens")
+            .header("x-goog-api-key", key.as_str())
+            .json(&serde_json::json!({"uses": 1}))
+            .send()
+            .map_err(|_| "Could not reach Gemini Live")?;
+        if !response.status().is_success() {
+            return Err(format!("Live session refused ({})", response.status()));
+        }
+        let token: serde_json::Value = response.json().map_err(|_| "Invalid Live response")?;
+        token["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "Missing Live session token".to_string())
+    })
+    .await
+    .map_err(|_| "Live session task failed".to_string())?
+}
+
 #[tauri::command]
 fn director_context(
     state: State<Workspace>,
@@ -1268,6 +1309,33 @@ fn preview_encoder_status(preference: String) -> studiocut_ai::media::EncoderSel
 }
 
 #[tauri::command]
+async fn choose_export_path(
+    app: tauri::AppHandle,
+    container: String,
+) -> Result<Option<String>, String> {
+    if !matches!(container.as_str(), "mp4" | "mov") {
+        return Err("Choose MP4 or MOV".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let choice = app
+            .dialog()
+            .file()
+            .add_filter("Video", &[container.as_str()])
+            .set_file_name(format!("StudioCut.{container}"))
+            .blocking_save_file();
+        choice
+            .map(|file| {
+                file.into_path()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .map_err(|e| e.to_string())
+            })
+            .transpose()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn export_start(
     app: tauri::AppHandle,
     state: State<Workspace>,
@@ -1334,11 +1402,13 @@ fn main() {
         .manage(studiocut_ai::mcp::McpCredentials::default())
         .invoke_handler(tauri::generate_handler![
             export_start,
+            choose_export_path,
             export_status,
             export_progress,
             export_cancel,
             lut_validate,
             director_context,
+            gemini_live_token,
             director_credential,
             director_propose,
             measure_loudness,

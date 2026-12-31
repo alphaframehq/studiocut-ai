@@ -77,8 +77,9 @@ impl Default for ExportSettings {
 impl ExportSettings {
     pub fn validate(&self) -> Result<(), String> {
         if !["mp4", "mov"].contains(&self.container.as_str())
-            || ![1080, 2160].contains(&self.height)
-            || ![24, 30, 60].contains(&self.fps)
+            || !([1080, 2160].contains(&self.height)
+                || (self.aspect == "vertical" && self.height == 1920))
+            || ![24, 25, 30, 50, 60].contains(&self.fps)
             || ![
                 "auto",
                 "libx264",
@@ -806,6 +807,9 @@ mod tests {
         assert_eq!(settings("landscape", "fit", 2160).width(), 3840);
         // 1080 * 9/16 = 607.5 -> 608; 2160 * 9/16 = 1215 -> 1216.
         assert_eq!(settings("vertical", "fit", 1080).width(), 608);
+        assert_eq!(settings("vertical", "cover", 1920).width(), 1080);
+        assert!(settings("vertical", "cover", 1920).validate().is_ok());
+        assert!(settings("landscape", "cover", 1920).validate().is_err());
         assert_eq!(settings("vertical", "cover", 2160).width(), 1216);
         assert_eq!(settings("square", "fit", 1080).width(), 1080);
         assert_eq!(settings("square", "cover", 2160).width(), 2160);
