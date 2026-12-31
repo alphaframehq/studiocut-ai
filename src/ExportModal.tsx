@@ -303,7 +303,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
             </div>
             <label>
               Encoder
-              <select value={encoder} onChange={(e) => {
+              <select aria-label="Encoder" value={encoder} onChange={(e) => {
                 setEncoder(e.target.value);
                 if (e.target.value==='prores_ks') {changeContainer('mov');setUseProxy(false);setPreset('master');}
                 else if (master) setPreset('custom');

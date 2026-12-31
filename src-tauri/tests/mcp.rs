@@ -517,13 +517,12 @@ fn start_mock_mcp(expected: usize) -> (u16, std::thread::JoinHandle<usize>) {
         }
         while buf.len() < header_end + len {
             match stream.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => return None,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
                 Err(_) => return None,
             }
         }
-        let body = String::from_utf8_lossy(&buf[header_end..(header_end + len).min(buf.len())])
-            .into_owned();
+        let body = String::from_utf8_lossy(&buf[header_end..header_end + len]).into_owned();
         Some((target, body))
     }
 
@@ -572,6 +571,12 @@ fn start_mock_mcp(expected: usize) -> (u16, std::thread::JoinHandle<usize>) {
         while served < expected && Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Windows can inherit the listener's nonblocking flag.
+                    // Wait for the bounded request instead of racing its headers.
+                    stream.set_nonblocking(false).expect("blocking mock stream");
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(10)))
+                        .expect("mock write timeout");
                     if let Some((_target, body)) = read_http_request(&mut stream) {
                         let (status, resp_body) = handle(&body);
                         let reason = match status {
@@ -579,16 +584,16 @@ fn start_mock_mcp(expected: usize) -> (u16, std::thread::JoinHandle<usize>) {
                             202 => "Accepted",
                             _ => "Not Found",
                         };
-                        let _ = stream.write_all(
+                        stream.write_all(
                             format!(
                                 "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                                 resp_body.len()
                             )
                             .as_bytes(),
-                        );
-                        let _ = stream.flush();
+                        ).expect("write mock MCP response");
+                        stream.flush().expect("flush mock MCP response");
+                        served += 1;
                     }
-                    served += 1;
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(10));
@@ -624,6 +629,46 @@ fn mock_streamable_http_test_connection_lists_tools() {
         Some("Generate a video")
     );
     assert!(result.tools[0].input_schema.is_object());
+}
+
+#[test]
+fn local_mcp_never_uses_configured_http_proxy() {
+    // Run the real MCP handshake test in a child with poisoned proxy settings,
+    // avoiding process-wide environment mutations while tests run in parallel.
+    // The bound sentinel never forwards requests and must receive none.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "mock_streamable_http_test_connection_lists_tools",
+            "--nocapture",
+        ])
+        .env("HTTP_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("https_proxy", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env("all_proxy", &proxy_url)
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .output()
+        .expect("run local MCP handshake with poisoned proxy");
+    assert!(
+        child.status.success(),
+        "expected direct MCP handshake: {} {}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        "child must run the exact real handshake regression"
+    );
+    assert!(
+        matches!(proxy.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "local MCP request must not reach a configured proxy"
+    );
 }
 
 #[test]

@@ -91,12 +91,16 @@ pub const HYPERFRAMES_MCP_URL: &str = "https://hyperframes.net/api/mcp";
 pub const HIGGSFIELD_CREDENTIAL_ID: &str = "higgsfield-rest";
 
 fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
+    http_client_builder(timeout)
+        .build()
+        .map_err(|_| "Cannot initialize secure HTTP client".into())
+}
+
+fn http_client_builder(timeout: Duration) -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder()
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "Cannot initialize secure HTTP client".into())
 }
 
 // --- JSON-RPC -----------------------------------------------------------
@@ -458,11 +462,23 @@ impl HttpClient {
         timeout: Duration,
     ) -> Result<Self, String> {
         let url = validate_remote_url(url)?;
+        // A validated local MCP server must never forward credentials or
+        // requests through a system or environment HTTP proxy. Keep ordinary
+        // HTTPS provider proxy behavior unchanged.
+        let builder = http_client_builder(timeout);
+        let builder = if url.host_str().is_some_and(is_loopback) {
+            builder.no_proxy()
+        } else {
+            builder
+        };
+        let http = builder
+            .build()
+            .map_err(|_| "Cannot initialize secure HTTP client")?;
         Ok(HttpClient {
             url,
             api_key,
             session_id: None,
-            http: http_client(timeout)?,
+            http,
             next_id: AtomicU64::new(1),
         })
     }
