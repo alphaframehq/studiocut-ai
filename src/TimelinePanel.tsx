@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, Scissors, Undo2, Redo2, Trash2 } from 'lucide-react';
 import { useProject } from './store';
+import { studioHref } from './routes';
 import { newId, timelineEnd, type Clip, type Track } from './timeline';
 
 export function Timeline() {
@@ -22,6 +23,7 @@ export function Timeline() {
   } = useProject();
   const [handles, setHandles] = useState(6);
   const [razor, setRazor] = useState(false);
+  const [snapping, setSnapping] = useState(true);
   const [zoom, setZoom] = useState(36);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [drag, setDrag] = useState<{
@@ -132,6 +134,7 @@ export function Timeline() {
     const d = dragRef.current;
     if (!d || !project) return;
     let current = d.original + Math.round(((event.clientX - d.x) / zoom) * fps);
+    if (!snapping) { setDrag({ ...d, current: Math.max(0, current) }); return; }
     // Snap-to-edge: clip edges magnetise to other clips, the playhead and 0.
     const clip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === d.id);
     const points = new Set<number>([0, Math.round(frame)]);
@@ -180,11 +183,14 @@ export function Timeline() {
   }
   function row(track: Track) {
     if (!project) return null;
+    const siblings = project.tracks.filter(t => t.kind === track.kind);
+    const position = siblings.findIndex(t => t.id === track.id);
     return (
       <div className={`track-row ${track.locked ? 'track-locked' : ''}`} key={track.id}>
         <div className="track-head">
-          <strong>{track.name}</strong>
-          <span>{track.kind}</span>
+          <input key={track.name} className="track-name" aria-label={`Rename track ${track.name}`} defaultValue={track.name} maxLength={80} disabled={busy || track.locked} onBlur={e => { const name = e.currentTarget.value.trim(); if (!name) e.currentTarget.value = track.name; else if (name !== track.name) void edit({type:'renameTrack',trackId:track.id,name}); }} onKeyDown={e => { if(e.key==='Enter') e.currentTarget.blur(); }}/>
+          <span>{track.kind === 'video' ? `Picture layer ${position + 1} · ${position === 0 ? 'top' : 'below'}` : track.kind}</span>
+          {track.kind === 'video' && <div className="layer-controls"><button aria-label={`Raise ${track.name}`} title="Raise picture layer" disabled={busy || track.locked || position === 0 || siblings[position-1]?.locked} onClick={() => void edit({type:'reorderTrack',trackId:track.id,direction:-1})}>↑</button><button aria-label={`Lower ${track.name}`} title="Lower picture layer" disabled={busy || track.locked || position === siblings.length-1 || siblings[position+1]?.locked} onClick={() => void edit({type:'reorderTrack',trackId:track.id,direction:1})}>↓</button></div>}
           <div>
             {(['muted', 'solo', 'locked'] as const).map((flag) => (
               <button
@@ -312,6 +318,7 @@ export function Timeline() {
         <button aria-label="Redo" disabled={busy || !history.future.length} onClick={() => void undo(true)}>
           <Redo2 size={15} />
         </button>
+        <button aria-label="Snap to clip edges" aria-pressed={snapping} onClick={() => setSnapping(v => !v)}>Snap</button>
         <button aria-label="Razor tool" aria-pressed={razor} onClick={() => setRazor(!razor)}>
           <Scissors size={15} /> Razor
         </button>
@@ -479,7 +486,7 @@ export function Timeline() {
           {project.tracks.map(row)}
           {!project.tracks.length && (
             <p className="timeline-empty">
-              Start with a clip from the <a href="#/media">media library</a>.
+              Start with a clip from the <a href={studioHref(project.id, 'media')}>media library</a>.
             </p>
           )}
         </div>
@@ -527,7 +534,7 @@ export function Timeline() {
               }}
             />
           </label>
-          <a href="#/inspector">Inspector</a>
+          <a href={studioHref(project.id, 'finish')}>Inspector</a>
           {clip.linkId && (
             <>
               <label>
@@ -563,7 +570,7 @@ export function Timeline() {
         </div>
       )}
       <p className="timeline-help">
-        Drag clips to move · Drag edges to trim · S to split · M to add a marker · Space to play · Ctrl/⌘ Z to undo
+        Top picture layer is foremost · Drag clips to move · Drag edges to trim · S to split · M to add a marker · Space to play · Ctrl/⌘ Z to undo
         · 50 edits per session
       </p>
     </section>

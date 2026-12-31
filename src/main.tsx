@@ -5,7 +5,9 @@ import { native, useProject } from './store';
 import './design-tokens.css';
 import './styles.css';
 import './analysis.css';
-import { Projects, Studio, currentRoute } from './Studio';
+import { Projects, Studio } from './Studio';
+import { currentRoute, routeForProject, studioHref } from './routes';
+import { emptyHistory } from './timeline';
 import { ExportModal } from './ExportModal';
 import { SettingsModal } from './SettingsModal';
 import './studio.css';
@@ -57,28 +59,58 @@ function App() {
     recoverProject,
     discardRecovery,
   } = useProject();
-  const [route, setRoute] = useState(currentRoute);
+  const [locationRoute, setRoute] = useState(() => currentRoute());
+  const pendingDeepLink = useRef(locationRoute.stage === 'projects' ? null : locationRoute);
+  const lastSession = useRef(0);
+  const route = routeForProject(locationRoute, project?.id);
   const [name, setName] = useState('Untitled project');
   const [format, setFormat] = useState('1920x1080');
   const [fps, setFps] = useState(30);
   const dialog = useRef<HTMLDialogElement>(null);
   const file = useRef<HTMLInputElement>(null);
-  const home = !project || route === 'projects';
+  const exportControl = useRef<HTMLSpanElement>(null);
+  const home = !project || route.stage === 'projects';
   const locked = busy || autosaving || !!recovery;
   useEffect(() => {
     const change = () => {
       const next = currentRoute();
-      if (next === 'projects') useProject.setState({ playing: false });
+      if (routeForProject(next, useProject.getState().project?.id).stage === 'projects') {
+        useProject.setState({ playing: false });
+      }
+      pendingDeepLink.current = next.stage === 'projects' ? null : next;
       setRoute(next);
     };
     window.addEventListener('hashchange', change);
     return () => window.removeEventListener('hashchange', change);
   }, []);
   useEffect(() => {
-    if (!session) return;
-    if (currentRoute() === 'projects') location.hash = '/media';
+    if (!project || lastSession.current === session) return;
+    lastSession.current = session;
+    const requested = pendingDeepLink.current;
+    const next = requested && requested.projectId === project.id ? requested : { stage: 'media' as const };
+    const href = studioHref(project.id, next.stage, 'panel' in next ? next.panel : undefined);
+    pendingDeepLink.current = null;
+    location.hash = href;
+    setRoute(currentRoute(href));
     dialog.current?.close();
-  }, [session]);
+  }, [session, project]);
+  useEffect(() => {
+    // Legacy links remain valid but never display the wrong project. Replace rather than
+    // push so back/forward operates on one canonical history entry per navigation.
+    // An external hash change may arrive before this effect from the previous render.
+    // Never overwrite that newer navigation with a stale normalization.
+    const latest = currentRoute();
+    if (JSON.stringify(latest) !== JSON.stringify(locationRoute)) return;
+    if (route.stage !== 'projects' && route.projectId) {
+      const href = studioHref(route.projectId, route.stage, route.panel);
+      if (location.hash !== href) {
+        history.replaceState(null, '', href);
+        setRoute(currentRoute(href));
+      }
+    } else if (!location.hash) {
+      history.replaceState(null, '', '#/projects');
+    }
+  }, [locationRoute, project?.id]);
   useEffect(() => {
     const warn = (e: BeforeUnloadEvent) => {
       if (project && !saved) e.preventDefault();
@@ -110,6 +142,13 @@ function App() {
   }, [project, projectPath, saved, locked, autosave, autosaveFailed]);
   const mayReplace = () =>
     !locked && (!project || saved || window.confirm('Continue without saving your current changes?'));
+  const closeProject = () => {
+    if (!mayReplace()) return;
+    useProject.setState({ project: null, projectPath: null, saved: true, history: emptyHistory(), selected: null, playing: false, frame: 0, faceTracks: {}, message: 'Project session closed.', error: '' });
+    pendingDeepLink.current = null;
+    location.hash = '#/projects';
+    setRoute({ stage: 'projects' });
+  };
   const open = () => {
     if (mayReplace()) {
       if (native) void openProject();
@@ -158,7 +197,8 @@ function App() {
                   Save as…
                 </button>
               )}
-              <ExportModal />
+              <span ref={exportControl}><ExportModal /></span>
+              <button className="icon-button" disabled={locked} aria-label="Close project session" title="Close project session" onClick={closeProject}><X size={16} /></button>
             </>
           )}
         </div>
@@ -185,6 +225,8 @@ function App() {
       <div className="studio-content" inert={!!recovery}>
         {home && (
           <Projects
+            requested={route.stage === 'projects' ? route.requested : undefined}
+            close={closeProject}
             create={start}
             open={open}
             recent={(path) => {
@@ -194,7 +236,7 @@ function App() {
         )}
         {project && (
           <div hidden={home} className="editor-host">
-            <Studio key={session} tool={route === 'projects' ? 'media' : route} />
+            <Studio key={session} openExport={() => exportControl.current?.querySelector('button')?.click()} route={route.stage === 'projects' ? { stage: 'media', projectId: project.id } : route} />
           </div>
         )}
       </div>

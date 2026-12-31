@@ -137,10 +137,10 @@ test('canvas defaults, navigation, history and export settings', async ({ page }
   await page.getByText('Portrait', { exact: true }).click();
   await page.locator('#frame-rate').selectOption('50');
   await button(page, 'Create project').click();
-  await expect(page).toHaveURL(/#\/media$/);
+  await expect(page).toHaveURL(/#\/studio\/[^/]+\/media$/);
   await page.getByRole('link', { name: 'AI Director' }).click();
   await page.getByLabel('Editing goal').fill('Preserve pauses');
-  await page.getByRole('link', { name: 'Inspector' }).click();
+  await page.getByRole('link', { name: /Finish/ }).click();
   await page.goBack();
   await expect(page.getByLabel('Editing goal')).toHaveValue('Preserve pauses');
   await button(page, 'Export').click();
@@ -150,7 +150,7 @@ test('canvas defaults, navigation, history and export settings', async ({ page }
   await button(page, 'Close export').click();
   await page.getByRole('link', { name: 'StudioCut projects' }).click();
   await page.getByText('Resume edit', { exact: false }).click();
-  await expect(page).toHaveURL(/#\/media$/);
+  await expect(page).toHaveURL(/#\/studio\/[^/]+\/media$/);
 });
 test('assembly links sound, waits for approval, supports undo and stale review', async ({ page }) => {
   await load(page);
@@ -280,20 +280,19 @@ test('all tool routes remain reachable at native minimum size', async ({ page })
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   await load(page);
-  for (const name of [
-    'media',
-    'director',
-    'analysis',
-    'inspector',
-    'audio',
-    'scopes',
-    'proxies',
-    'connections',
-    'mcp',
+  for (const [stage, panel] of [
+    ['media', null], ['media', 'proxies'], ['director', null], ['director', 'connections'],
+    ['director', 'mcp'], ['edit', null], ['edit', 'analysis'], ['finish', null],
+    ['finish', 'audio'], ['finish', 'scopes'], ['review', null], ['deliver', null],
   ]) {
-    const target = page.locator('.tool-nav a[href="#/' + name + '"]');
-    await target.click();
-    await expect(target).toHaveAttribute('aria-current', 'page');
+    const stageLink = page.locator(`.tool-nav a[href$="/${stage}"]`);
+    await stageLink.click();
+    await expect(stageLink).toHaveAttribute('aria-current', 'page');
+    if (panel) {
+      const panelLink = page.locator(`.context-tools a[href$="?panel=${panel}"]`);
+      await panelLink.click();
+      await expect(panelLink).toHaveAttribute('aria-current', 'page');
+    }
     await expect(page.locator('.dock-panel:visible')).toHaveCount(1);
     await expect(page.locator('.preview-player')).toBeVisible();
     expect(await page.locator('.studio-content').evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);

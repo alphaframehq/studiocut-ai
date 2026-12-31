@@ -12,6 +12,9 @@ import {
   Sparkles,
   Unplug,
   Workflow,
+  Clapperboard,
+  CheckCircle2,
+  FileOutput,
 } from 'lucide-react';
 import { native, useProject } from './store';
 import { getRecentProjects } from './preferences';
@@ -27,32 +30,47 @@ import { ScopesPanel } from './ScopesPanel';
 import { AudioMixer } from './AudioMixer';
 import { ProxyToggle } from './ProxyToggle';
 import { SetupCheck } from './SetupCheck';
+import { studioHref, type Stage, type Panel, type StudioRoute } from './routes';
+import { timelineEnd } from './timeline';
 
 const tools = [
-  ['media', 'Media', Film, MediaLibrary],
-  ['director', 'AI Director', Sparkles, DirectorPanel],
-  ['analysis', 'Analysis', Captions, AnalysisPanel],
-  ['inspector', 'Inspector', SlidersHorizontal, FinishingPanel],
-  ['audio', 'Mixer', AudioLines, AudioMixer],
-  ['scopes', 'Scopes', ScanLine, ScopesPanel],
-  ['proxies', 'Proxies', GalleryVerticalEnd, ProxyToggle],
-  ['connections', 'APIs', Unplug, ApiConnectionsPanel],
-  ['mcp', 'MCP', Workflow, McpPanel],
+  ['media', MediaLibrary], ['director', DirectorPanel], ['analysis', AnalysisPanel],
+  ['inspector', FinishingPanel], ['audio', AudioMixer], ['scopes', ScopesPanel],
+  ['proxies', ProxyToggle], ['connections', ApiConnectionsPanel], ['mcp', McpPanel],
 ] as const;
-export type Tool = (typeof tools)[number][0];
-export function currentRoute(): Tool | 'projects' {
-  const id = location.hash.slice(2);
-  return tools.find(([key]) => key === id)?.[0] ?? 'projects';
-}
+type Tool = (typeof tools)[number][0] | 'edit' | 'review' | 'deliver';
+const stages = [
+  ['media', 'Media', Film], ['director', 'AI Director', Sparkles], ['edit', 'Edit', Clapperboard],
+  ['finish', 'Finish', SlidersHorizontal], ['review', 'Review', CheckCircle2], ['deliver', 'Deliver', FileOutput],
+] as const;
+const stagePanels: Record<Stage, readonly [Panel, string, typeof Film][]> = {
+  media: [['proxies', 'Proxies', GalleryVerticalEnd]],
+  director: [['connections', 'APIs', Unplug], ['mcp', 'MCP', Workflow]],
+  edit: [['analysis', 'Analysis', Captions]],
+  finish: [['audio', 'Mixer', AudioLines], ['scopes', 'Scopes', ScanLine]],
+  review: [], deliver: [],
+};
+const descriptions: Record<Stage, string> = {
+  media: 'Import and organize your source material.',
+  director: 'Brief the director, draft a cut and approve edits without touching originals.',
+  edit: 'Shape picture and sound on the shared timeline.',
+  finish: 'Adjust selected clips, color, sound and scopes.',
+  review: 'Check the cut, review outstanding decisions and inspect the deliverable.',
+  deliver: 'Prepare an output from this project, then monitor the render.',
+};
 
 export function Projects({
   create,
   open,
   recent,
+  close,
+  requested,
 }: {
   create: (format: string) => void;
   open: () => void;
   recent: (path: string) => void;
+  close: () => void;
+  requested?: string;
 }) {
   const { project, busy, autosaving, saved } = useProject();
   const files = native ? getRecentProjects() : [];
@@ -69,6 +87,7 @@ export function Projects({
           Open project
         </button>
       </div>
+      {requested && <p className="project-link-notice" role="status">This link belongs to another or unopened project. Open its project file to continue; the current edit has not been replaced.</p>}
       <section className="new-canvas" aria-label="Create a project">
         <div>
           <h2>Start a new edit</h2>
@@ -111,7 +130,7 @@ export function Projects({
         ))}
       </div>
       {project && (
-        <a className="project-row resume" href="#/media">
+        <a className="project-row resume" href={studioHref(project.id, 'media')}>
           <Film size={20} />
           <div>
             <small>Current session · {saved ? 'Saved' : 'Unsaved changes'}</small>
@@ -120,6 +139,7 @@ export function Projects({
           Resume edit →
         </a>
       )}
+      {project && <button className="button secondary" disabled={disabled} onClick={close}>Close current session</button>}
       {native ? (
         <>
           <h2>Recent projects</h2>
@@ -150,28 +170,47 @@ export function Projects({
   );
 }
 
-function Dock({ tool }: { tool: Tool }) {
-  // Keep work in progress (prompts, reviews and forms) when switching tools.
+function WorkflowPanel({ stage, projectId, openExport }: { stage: 'edit' | 'review' | 'deliver'; projectId: string; openExport: () => void }) {
+  const { project, selected, saved } = useProject();
+  if (!project) return null;
+  const count = project.tracks.reduce((n, track) => n + track.clips.length, 0);
+  const duration = timelineEnd(project.tracks) / project.settings.fps;
+  return <section className="workflow-panel">
+    <h2>{stage === 'edit' ? 'Editing desk' : stage === 'review' ? 'Review the cut' : 'Delivery desk'}</h2>
+    <p>{project.assets.length} sources · {count} clips · {duration.toFixed(2)} seconds</p>
+    {stage === 'edit' ? <>
+      <p>{selected ? 'A clip is selected. Trim, split, move or finish it using the timeline.' : 'Select a clip in the timeline to edit. Add footage from Media or draft an assembly with the Director.'}</p>
+      <a className="button secondary" href={studioHref(projectId, 'media')}>Source media</a>
+      <a className="button secondary" href={studioHref(projectId, 'director')}>AI Director</a>
+      <a className="button secondary" href={studioHref(projectId, 'finish')}>Inspector</a>
+      <ProjectInfo />
+    </> : <>
+      <ul className="workflow-checklist">
+        <li>{project.assets.length ? 'Sources imported' : 'Import source media first'}</li>
+        <li>{count ? `${count} timeline clips to review` : 'Timeline is empty — assemble a cut'}</li>
+        <li>{saved ? 'Project saved' : 'Save your project before delivery'}</li>
+      </ul>
+      <p>Inspect picture and sound in the monitor; some finishing and layer effects require a render check. These indicators are project facts, not a quality certification.</p>
+      {stage === 'review' ? <><a className="button secondary" href={studioHref(projectId, 'director')}>Review AI proposals</a><a className="button secondary" href={studioHref(projectId, 'finish')}>Check picture and sound</a><a className="button primary" href={studioHref(projectId, 'deliver')}>Continue to delivery</a></> : <><p>{native ? 'Choose file settings, render and see job progress. Original media is preserved.' : 'Rendering requires the desktop app. You can download the project from this browser.'}</p><button className="button primary" onClick={openExport}>Output settings &amp; render jobs</button><a className="button secondary" href={studioHref(projectId, 'review')}>Back to review</a></>}
+    </>}
+  </section>;
+}
+function Dock({ route, projectId, openExport }: { route: StudioRoute; projectId: string; openExport: () => void }) {
+  const tool: Tool = route.panel ?? (route.stage === 'finish' ? 'inspector' : route.stage);
+  // Retain local forms and pending proposals when switching stages. Do not keep expensive scopes mounted.
   const [seen, setSeen] = useState<Set<Tool>>(() => new Set());
-  useEffect(() => {
-    setSeen((prev) => (prev.has(tool) ? prev : new Set(prev).add(tool)));
-  }, [tool]);
-  return (
-    <div className="dock">
-      {tools.map(([id, , , Panel]) => {
-        if (tool !== id && (!seen.has(id) || id === 'scopes')) return null;
-        return (
-          <div key={id} hidden={tool !== id} className="dock-panel">
-            {id === 'media' && <h2>Media library</h2>}
-            <Panel />
-            {id === 'media' && <ProjectInfo />}
-            {id === 'director' && <a href="#/connections">Manage API connections →</a>}
-            {['analysis', 'inspector', 'audio', 'proxies'].includes(id) && <a href="#/media">Back to media →</a>}
-          </div>
-        );
-      })}
-    </div>
-  );
+  useEffect(() => setSeen(prev => prev.has(tool) ? prev : new Set(prev).add(tool)), [tool]);
+  return <div className="dock">
+    {tools.map(([id, Component]) => {
+      if (tool !== id && (!seen.has(id) || id === 'scopes')) return null;
+      return <div key={id} hidden={tool !== id} className="dock-panel">
+        {id === 'media' && <h2>Media library</h2>}
+        <Component />
+        {id === 'media' && <ProjectInfo />}
+      </div>;
+    })}
+    {(['edit', 'review', 'deliver'] as const).map(stage => tool === stage && <div key={stage} className="dock-panel"><WorkflowPanel stage={stage} projectId={projectId} openExport={openExport}/></div>)}
+  </div>;
 }
 function ProjectInfo() {
   const p = useProject((s) => s.project);
@@ -191,23 +230,30 @@ function ProjectInfo() {
   );
 }
 
-export function Studio({ tool }: { tool: Tool }) {
+export function Studio({ route, openExport }: { route: StudioRoute; openExport: () => void }) {
+  const projectId = route.projectId!;
   const [height, setHeight] = useState(42);
   const stage = useRef<HTMLDivElement>(null);
   const resize = (value: number) => setHeight(Math.min(64, Math.max(25, value)));
   return (
     <main className="studio">
-      <nav className="tool-nav" aria-label="Editing tools">
-        {tools.map(([id, label, Icon]) => (
-          <a key={id} href={'#/' + id} aria-current={tool === id ? 'page' : undefined}>
-            <Icon size={18} />
-            {label}
+      <nav className="tool-nav" aria-label="Studio workflow">
+        {stages.map(([id, label, Icon], index) => (
+          <a key={id} href={studioHref(projectId, id)} aria-current={route.stage === id ? 'page' : undefined}>
+            <small aria-hidden="true">{index + 1}</small><Icon size={17} />{label}
           </a>
         ))}
       </nav>
+      <div className="workspace-context">
+        <span>{descriptions[route.stage]}</span>
+        {stagePanels[route.stage].length > 0 && <nav aria-label={`${route.stage} tools`} className="context-tools">
+          <a aria-current={!route.panel ? 'page' : undefined} href={studioHref(projectId, route.stage)}>{route.stage === 'finish' ? 'Inspector' : route.stage === 'director' ? 'Brief & review' : route.stage === 'media' ? 'Library' : 'Timeline'}</a>
+          {stagePanels[route.stage].map(([id, label, Icon]) => <a key={id} aria-current={route.panel === id ? 'page' : undefined} href={studioHref(projectId, route.stage, id)}><Icon size={14}/>{label}</a>)}
+        </nav>}
+      </div>
       <div className="stage" ref={stage} style={{ '--timeline-size': height + '%' } as CSSProperties}>
         <div className="workspace-top">
-          <Dock tool={tool} />
+          <Dock route={route} projectId={projectId} openExport={openExport} />
           <Preview />
         </div>
         <div

@@ -744,3 +744,23 @@
 .studio .clip-inspector label {
   font-size: var(--text-base);
 }
+/* One project, six stages, contextual tools; the monitor and timeline remain mounted. */
+.tool-nav { justify-content: flex-start; }
+.tool-nav a { flex: 1 0 auto; justify-content: center; }
+.tool-nav a small { font-family: var(--font-mono); color: var(--muted); }
+.tool-nav a[href$='/director'] svg { color: var(--color-gold); }
+.workspace-context { display: flex; flex: none; align-items: center; gap: 12px; justify-content: space-between; padding: 5px 12px; min-width: 0; background: var(--color-bg); border-bottom: 1px solid var(--line); font-size: var(--text-sm); color: var(--muted); }
+.workspace-context > span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.context-tools { display: flex; flex: none; gap: 3px; }
+.context-tools a { display: flex; align-items: center; gap: 5px; padding: 6px 8px; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--muted); text-decoration: none; white-space: nowrap; }
+.context-tools a[aria-current], .context-tools a:hover { color: var(--mint); border-color: var(--color-border-strong); background: var(--color-surface-elevated); }
+.workflow-panel { display: grid; align-content: start; gap: 10px; }
+.workflow-panel > p { line-height: 1.5; color: var(--muted); }
+.workflow-panel .button { display: inline-flex; justify-self: start; align-items: center; text-decoration: none; white-space: normal; }
+.workflow-checklist { padding-left: 20px; line-height: 1.8; }
+.project-link-notice { padding: 12px; border: 1px solid var(--color-border-strong); border-radius: var(--radius-md); }
+@media(max-width:760px) { .workspace-context { flex-wrap: wrap; } .workspace-context > span { min-width: 100%; } .tool-nav a { flex-grow: 0; } }
+.studio .track-name { width: 100%; min-width: 0; padding: 2px 4px; border: 1px solid transparent; color: var(--color-text); font: inherit; font-weight: 600; background: transparent; }
+.studio .track-name:not(:disabled):hover, .studio .track-name:focus { border-color: var(--color-border-strong); background: var(--color-input); }
+.studio .track-head .layer-controls { display: flex; gap: 3px; }
+.studio .track-row:has(.layer-controls) { min-height: 86px; }

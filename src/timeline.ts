@@ -10,7 +10,9 @@ export type Clip = { id: string; assetId: string; linkId: string | null; start: 
 export type Track = { id: string; name: string; kind: 'video' | 'audio' | 'caption'; muted: boolean; solo: boolean; locked: boolean; clips: Clip[] };
 export type Edit =
   | { type: 'addTrack'; kind: Track['kind'] }
-  | { type: 'addClip'; assetId: string; start: number; trackId?: string }
+  | { type: 'addClip'; assetId: string; start: number; trackId?: string; mode?: 'place' | 'insert' }
+  | { type: 'reorderTrack'; trackId: string; direction: -1 | 1 }
+  | { type: 'renameTrack'; trackId: string; name: string }
   | { type: 'move'; clipId: string; start: number }
   | { type: 'trim'; clipId: string; edge: 'in' | 'out'; frame: number }
   | { type: 'split'; clipId: string; frame: number }
@@ -38,11 +40,24 @@ export function editTimeline(project: Project, edit: Edit): Project {
   next.revision++;
   const tracks = next.tracks;
   const addTrack = (kind: Track['kind']) => {
-    const track: Track = { id: newId(), name: `${kind === 'video' ? 'Video' : 'Audio'} ${tracks.filter(t => t.kind === kind).length + 1}`, kind, muted: false, solo: false, locked: false, clips: [] };
+    const track: Track = { id: newId(), name: `${kind === 'video' ? 'Video' : kind === 'audio' ? 'Audio' : 'Captions'} ${tracks.filter(t => t.kind === kind).length + 1}`, kind, muted: false, solo: false, locked: false, clips: [] };
     tracks.push(track);
     return track;
   };
   if (edit.type === 'addTrack') addTrack(edit.kind);
+  else if (edit.type === 'reorderTrack' || edit.type === 'renameTrack') {
+    const index = tracks.findIndex(t => t.id === edit.trackId);
+    const track = tracks[index];
+    if (!track || track.locked) throw new Error('Choose an unlocked track.');
+    if (edit.type === 'renameTrack') {
+      track.name = edit.name.trim();
+    } else {
+      const target = tracks.map((t, i) => ({t,i})).filter(({t,i}) => t.kind === track.kind && (edit.direction < 0 ? i < index : i > index));
+      const other = (edit.direction < 0 ? target.at(-1) : target[0]);
+      if (!other || other.t.locked) throw new Error('No unlocked adjacent track of this kind.');
+      [tracks[index], tracks[other.i]] = [tracks[other.i], tracks[index]];
+    }
+  }
   else if (edit.type === 'toggle') {
     const track = tracks.find(t => t.id === edit.trackId);
     if (!track) throw new Error('Track not found.');
@@ -53,6 +68,17 @@ export function editTimeline(project: Project, edit: Edit): Project {
     if (!asset) throw new Error('Media not found.');
     const duration = asset.kind === 'image' ? project.settings.fps * 5 : Math.floor(asset.duration! * project.settings.fps);
     if (!duration) throw new Error('Media is shorter than one project frame.');
+    if (edit.mode === 'insert') {
+      // Boundary-only insertion is atomic across picture, sound and captions.
+      // Refuse cuts through clips rather than silently split or detach material.
+      // Markers are timeline-position annotations and are not part of this track edit.
+      if (!Number.isInteger(edit.start) || edit.start < 0 || edit.start > timelineEnd(tracks)) throw new Error('Place the playhead within the timeline.');
+      for (const track of tracks) {
+        if (track.clips.some(c => c.start < edit.start && edit.start < c.start + c.duration)) throw new Error('Insert requires a clear boundary on every track. Split crossing clips first.');
+        if (track.locked && track.clips.some(c => c.start >= edit.start)) throw new Error('Unlock downstream tracks before inserting.');
+      }
+      for (const track of tracks) for (const clip of track.clips) if (clip.start >= edit.start) clip.start += duration;
+    }
     const kinds: Track['kind'][] = asset.kind === 'audio' ? ['audio'] : asset.audioStream === null ? ['video'] : ['video', 'audio'];
     const linkId = kinds.length === 2 ? newId() : null;
     for (const kind of kinds) {
