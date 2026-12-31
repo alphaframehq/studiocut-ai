@@ -42,7 +42,7 @@ export function FinishingPanel() {
   }
   const number = (label: string, key: 'speed' | 'brightness' | 'contrast' | 'saturation' | 'gain', min: number, max: number, step = .05) => <label>{label}<input aria-label={label} type="number" min={min} max={max} step={step} key={`${clip?.id}-${f[key]}`} defaultValue={f[key]} onBlur={e => { const value = Number(e.currentTarget.value); if (value !== f[key]) void apply({ [key]: value }); }} onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }} /></label>;
   return <section className="finishing-panel" aria-label="Color and audio inspector"><header><strong>Color / Audio</strong><span>EXPORT FINISHING</span></header>
-    <p className="finish-note">These settings are applied on export, not in the preview player.</p>
+    <p className="finish-note">Preview approximates speed, gain and basic grading. Use export to check the final picture and audio.</p>
     {!clip || !track || track.kind === 'caption' ? <p>Select a video or audio clip in the timeline to finish it.</p> : <fieldset disabled={busy || track.locked}><legend>{track.name} · selected clip</legend>
       {number('Speed (linked A/V)', 'speed', .25, 4, .25)}
       <small>Duration stays fixed; speed changes source consumption. Trim first to leave enough source media.</small>
@@ -68,7 +68,7 @@ export function FinishingPanel() {
         <small>Auto-ducking listens to unmuted Voice tracks. No Voice track means no ducking.</small>
       </>}
     </fieldset>}
-    {clip && track?.kind === 'video' && <div className="thumbnail-box"><button className="button secondary" disabled={busy || thumbBusy} onClick={() => void grabThumbnail()}>{thumbBusy ? 'Grabbing frame…' : 'Grab thumbnail at playhead'}</button>{thumbnail && <><img src={thumbnail} alt="Thumbnail frame at the playhead" /><a className="button secondary" href={thumbnail} download={`${project?.name ?? 'thumbnail'}-thumb.png`}>Download PNG</a></>}<small>Pure frame grab — no grade or captions applied.</small></div>}
+    {clip && track?.kind === 'video' && <div className="thumbnail-box"><button className="button secondary" disabled={!isTauri() || busy || thumbBusy} onClick={() => void grabThumbnail()}>{thumbBusy ? 'Grabbing frame…' : 'Grab thumbnail at playhead'}</button>{thumbnail && <><img src={thumbnail} alt="Thumbnail frame at the playhead" /><a className="button secondary" href={thumbnail} download={`${project?.name ?? 'thumbnail'}-thumb.png`}>Download PNG</a></>}<small>Pure frame grab — no grade or captions applied.</small></div>}
     {error && <p role="alert" className="error">{error}</p>}
   </section>;
 }

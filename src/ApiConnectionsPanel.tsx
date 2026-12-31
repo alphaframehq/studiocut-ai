@@ -70,7 +70,7 @@ function testLine(result: ApiConnectionTestResult): string {
 }
 
 export function ApiConnectionsPanel() {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(true);
   const [connections, setConnections] = useState<ApiConnection[]>([]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState(EMPTY_FORM);

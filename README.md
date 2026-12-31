@@ -2,22 +2,29 @@
 
 [![CI](https://github.com/alphaframehq/studiocut-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/alphaframehq/studiocut-ai/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Version: v0.1.0 unreleased](https://img.shields.io/badge/version-v0.1.0--unreleased-lightgrey)
+[Download v0.1.0 for Windows or Linux](https://github.com/alphaframehq/studiocut-ai/releases/tag/v0.1.0)
 
-A local-first video editor with an AI Director, built with React, TypeScript,
-Rust and Tauri. Your media stays on your machine — originals are referenced
-by path and fingerprint, never copied or uploaded. The AI Director and
-transcription providers work with your own API keys (bring your own key);
-there is no built-in key and no cloud account.
+StudioCut is a local-first video editor built with React, TypeScript, Rust and Tauri.
+The studio workflow described below is under development on this branch.
+The published v0.1.0 installers predate these changes.
 
-> **Status: v0.1.0 is in active development and has not been released.**
-> No installers are published yet. The editor, timeline, transcription,
-> AI Director and FFmpeg export are implemented. The application has
-> launched and stayed alive on a Windows CI runner (smoke test — see
-> [Screenshots](#screenshots)), but no human has run it yet, and macOS
-> and Linux native desktop qualification is still open. See
-> [`PLAN.md`](PLAN.md) for the milestone record and its limits, and
-> [Known limits](#known-limits) below for the honest list.
+Originals are referenced by path and fingerprint. The optional cloud transcription
+service receives selected audio after approval. The Director can receive catalog
+metadata, transcript, preferences, a prior edit list and optionally sampled frames.
+Review the consent controls before using a cloud service.
+
+## Studio workflow
+
+1. Choose a project canvas or open a local `.studiocut` file. Save once on desktop to enable autosave. Returning to Projects keeps your editing session open.
+2. Import footage. Append clips in order or place a clip at the playhead. Use the timeline to trim and split. J and L cuts unlink the audio pair and require spare source audio and free timeline space.
+3. In **AI Director**, draft a local assembly or select an original-speed shot and use **Analyse shot**. The latter uses local scene, pause and loudness measurements. Review pause cuts carefully because ripple edits affect every track.
+4. Pin up to six timeline clips and enter continuity notes under **Project memory**. Pinning records clip identifiers and timing. It does not upload images. This device keeps up to eight project decision records and derives preferences from repeated votes. Project context is opt-in. Clear it in the same panel. Existing global style feedback and conversation history are separate.
+5. Choose a model and save its credential. OpenAI's `gpt-6.3-astra` uses the Responses API. Gemini Live takes typed questions, returns a transcript and optional spoken playback, and can transfer a response to an editable brief. It uses a separate, single-use session token and sends no footage or microphone audio. Provider availability and billing depend on your account.
+6. Generate one proposal or run three passes with the same model for picture, sound and color, then continuity. Each pass revises a complete EDL against the original revision. Review any successful pass, including after an interruption. Stopping takes effect after the current request. New edits invalidate old proposals. Inspect the operation list and approve the changes you want. Use undo to restore the previous timeline.
+7. Open Export, verify the canvas and frame rate, and browse to a new output file. For vertical Full HD choose 1080 × 1920. Check the finished render for grading, audio processing and sync.
+
+The browser preview supports project files and timeline edits. Use the desktop
+app for media import, model requests, FFmpeg analysis and rendering.
 
 ## Features
 
@@ -50,11 +57,8 @@ there is no built-in key and no cloud account.
 - **Kinetic captions** in 4 presets (Hormozi, Minimal, Documentary, Neon).
 - **Shot detection** uses a brightness/texture heuristic — not machine
   learning and not face detection.
-- **Speaker diarization, music beat detection and auto-reframe are
-  heuristics, not models.** Diarization produces pause-based speaker-turn
-  hints from word timestamps; beat detection uses energy-based onset
-  detection; reframe computes a centre crop with no face tracking. No
-  diarization or beat model is bundled. See `src-tauri/src/ai_gaps.rs`.
+- Speaker turns and beat detection use timing and energy heuristics. Reframing
+  supports a local BlazeFace model with motion and centre-crop fallbacks.
 
 ### MCP
 
@@ -73,7 +77,7 @@ there is no built-in key and no cloud account.
 ### Finishing and export
 
 - Color grading, LUTs (`.cube`), audio mastering with ducking.
-- Deterministic FFmpeg export (MP4/MOV, 1080p/4K, 24/30/60 fps) with
+- Deterministic FFmpeg export (MP4/MOV, 1080p/4K, 24/25/30/50/60 fps) with
   progress, cancel, FFprobe validation and atomic publish. Existing files
   are never overwritten.
 - **License gate** — an offline Ed25519 license, bound to the machine
@@ -82,6 +86,8 @@ there is no built-in key and no cloud account.
   the gate.
 
 ## Screenshots
+
+These historical Windows captures show the earlier layout.
 
 Real screenshots of the running application, captured by the Windows CI
 smoke test on 28 November 2026. The app was launched from the release
@@ -156,9 +162,7 @@ flowchart TD
     TR --> WH["whisper-cli (optional)"]
 ```
 
-The frontend talks to Rust only through Tauri commands. All editing,
-rendering and analysis decisions live in the Rust backend; the UI holds
-presentation state.
+Desktop operations use Tauri commands. The UI prepares and checks drafts, and Rust validates the final changes. Gemini Live uses a WebSocket from the WebView after the backend creates a temporary token.
 
 ## Requirements
 
@@ -171,9 +175,8 @@ presentation state.
 
 FFmpeg location: on `PATH`, or point at it explicitly — the backend
 honours `FFMPEG_PATH` and `FFPROBE_PATH` (full path to the binary).
-Release builds are being prepared to bundle FFmpeg and FFprobe as
-sidecars so no separate install is needed; until a release ships, a
-source build needs FFmpeg + FFprobe on `PATH` (or via those variables).
+The release workflow bundles FFmpeg and FFprobe sidecars. For local builds follow [SETUP_BINARIES.md](SETUP_BINARIES.md).
+
 Without FFmpeg, import and export fail with a clear error; the editor
 UI still opens.
 
@@ -231,8 +234,7 @@ this repository: before distributing a build, sign it with the platform
 identity (Apple Developer ID with notarization on macOS; a code-signing
 certificate on Windows) and record the identity used.
 
-**No installers have been published.** v0.1.0 is unreleased, and there is
-no download link.
+The published release includes Windows NSIS and MSI installers and a Linux Debian package. macOS packaging is disabled in the release matrix.
 
 ### Issuing a license
 
@@ -268,9 +270,7 @@ wired into the build (`tauri-plugin-updater` in `src-tauri/Cargo.toml`,
 registered in `src-tauri/src/main.rs`, capability granted in
 `src-tauri/capabilities/main.json`). The private signing key is supplied
 as the `TAURI_SIGNING_PRIVATE_KEY` environment variable at build time;
-never commit it. **No update has ever been served**, because no release
-exists yet — the first published update, with its signature verified by
-a fresh install, is still to be done.
+never commit it. The published release includes an updater manifest. End-to-end update installation requires separate verification.
 
 ### Still manual before release
 
@@ -291,11 +291,8 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 ```
 
-115 test functions are in the tree on this commit (63 unit tests in
-`src-tauri/src/`, 52 integration tests in `src-tauri/tests/`, counted
-from `#[test]` attributes). Export/qualification tests run real FFmpeg
-against generated fixtures, so they need `ffmpeg`/`ffprobe` on `PATH`
-(or `FFMPEG_PATH`/`FFPROBE_PATH`) and take a while.
+Run the browser regression suite after `npm ci` with `npx playwright install chromium` and `npm test`. Set `CHROMIUM_PATH` to use an installed Chromium executable instead.
+The tests exercise real React components. Desktop IPC and provider responses in these tests use fixtures. They do not call paid models or prove native integration. Rust export tests run FFmpeg on generated footage.
 
 ## Layout
 
@@ -311,20 +308,16 @@ STYLE_GUIDE.md     UI style guide
 
 ## Known limits (honest list)
 
-- Desktop verification is still open: no human has run the app yet,
-  and macOS/Linux native verification has not happened. Hardware
-  encoding has only been shown to fall back to libx264 on Linux.
-- v0.1.0 is unreleased; no installers or updates have ever been published
-  or served.
-- Finishing controls are export-only; the preview does not show grading yet.
-- Portrait/square canvases are letterboxed into 16:9 on export.
+- Native Windows smoke tests check launch. Real footage review, macOS qualification, hardware encoding and live provider sessions require separate checks.
+- Preview approximates color, speed and audio. FFmpeg applies the full export graph. The preview uses Web Audio playback rate, so pitch can differ from the exported audio.
+
 - One export job at a time; max 128 clips per render.
-- No autosave yet — save explicitly (`.studiocut` file).
+- Autosave starts after a desktop project has a saved path. Browser edits require manual downloads.
+
 - Video scopes are approximations of the full-resolution frame (see
   [Features](#features)).
-- Speaker diarization, music beat detection and auto-reframe are
-  heuristics, not machine-learning models (see
-  [Features](#features)); no face tracking.
+- Model passes share one provider and are limited to the supported edit operations. Project memory adapts prompts without training model weights.
+
 - Release builds need a vendor-signed license to run Director/export;
   see the Release section for the issuing tool.
 

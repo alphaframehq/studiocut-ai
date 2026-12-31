@@ -8,7 +8,7 @@ type LicenseStatus = { fingerprint: string; mode: string; licensed: boolean; lic
 
 const providers: { id: Provider; label: string; defaultEndpoint: string; defaultModel: string; endpointLabel?: string }[] = [
   { id: 'gemini', label: 'Gemini', defaultEndpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent', defaultModel: 'gemini-3.5-flash-lite' },
-  { id: 'openai', label: 'OpenAI', defaultEndpoint: 'https://api.openai.com/v1/chat/completions', defaultModel: 'gpt-4o-mini' },
+  { id: 'openai', label: 'OpenAI', defaultEndpoint: 'https://api.openai.com/v1/responses', defaultModel: 'gpt-6.3-astra' },
   { id: 'claude', label: 'Claude', defaultEndpoint: 'https://api.anthropic.com/v1/messages', defaultModel: 'claude-sonnet-4' },
   { id: 'groq', label: 'Groq', defaultEndpoint: 'https://api.groq.com/openai/v1/chat/completions', defaultModel: 'llama-3.3-70b-versatile' },
   { id: 'openrouter', label: 'OpenRouter', defaultEndpoint: 'https://openrouter.ai/api/v1/chat/completions', defaultModel: 'openai/gpt-4o-mini' },

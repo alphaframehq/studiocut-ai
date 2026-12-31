@@ -200,7 +200,7 @@ const POLL_MAX_ATTEMPTS = 120; // 10 minutes at 5-second intervals.
 
 export function McpPanel() {
   const { project, busy, importMedia } = useProject();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(true);
   const [presets, setPresets] = useState<McpPreset[]>([]);
   const [presetsError, setPresetsError] = useState('');
   const [servers, setServers] = useState<McpServerConfig[]>(() => getMcpServers());

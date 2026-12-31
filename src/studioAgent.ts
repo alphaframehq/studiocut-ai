@@ -1,0 +1,181 @@
+import { invoke } from '@tauri-apps/api/core';
+import { compileEdl, type Edl, type Operation } from './edl';
+import type { Project } from './project';
+import type { Cut, Scene } from './analysis';
+import { newId, timelineEnd } from './timeline';
+
+type Decision = { revision: number; accepted: string[]; declined: string[] };
+export type Memory = { notes: string; references: string[]; decisions: Decision[] };
+const memoryKey = (id: string) => 'studiocut.direction.' + id;
+
+export function readMemory(id: string): Memory {
+  try {
+    const data = JSON.parse(localStorage.getItem(memoryKey(id)) || 'null');
+    if (typeof data?.notes === 'string' && Array.isArray(data.references) && Array.isArray(data.decisions)) {
+      return {
+        notes: data.notes.slice(0, 800),
+        references: data.references.filter((r: unknown) => typeof r === 'string').slice(0, 6),
+        decisions: data.decisions
+          .filter(
+            (d: Decision) =>
+              Number.isInteger(d?.revision) && Array.isArray(d?.accepted) && Array.isArray(d?.declined),
+          )
+          .slice(-8),
+      };
+    }
+  } catch {
+    /* Storage may be disabled or contain an older format. */
+  }
+  return { notes: '', references: [], decisions: [] };
+}
+export function writeMemory(id: string, memory: Memory) {
+  try {
+    if (!memory.notes && !memory.references.length && !memory.decisions.length)
+      localStorage.removeItem(memoryKey(id));
+    else localStorage.setItem(memoryKey(id), JSON.stringify(memory));
+    return true;
+  } catch {
+    return false;
+  }
+}
+export function learn(memory: Memory, revision: number, yes: Operation[], no: Operation[]): Memory {
+  const decision = {
+    revision,
+    accepted: [...new Set(yes.map((op) => op.type))],
+    declined: [...new Set(no.map((op) => op.type))],
+  };
+  return { ...memory, decisions: [...memory.decisions, decision].slice(-8) };
+}
+
+export type Evidence = {
+  revision: number;
+  clipId: string;
+  scenes?: Scene[];
+  pauses?: Cut[];
+  sound?: { integratedLufs: number; gainDb: number };
+  unavailable: string[];
+};
+export async function inspectShot(project: Project, clipId: string, step: (s: string) => void) {
+  const clip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === clipId);
+  const asset = project.assets.find((a) => a.id === clip?.assetId);
+  if (!clip || !asset || clip.caption || asset.kind === 'image')
+    throw new Error('Select a video or audio clip to analyse.');
+  if ((clip.effects?.finishing?.speed ?? 1) !== 1)
+    throw new Error('Analyse the original at 1× speed before retiming.');
+  const snapshot = { projectId: project.id, revision: project.revision, clipId };
+  const result: Evidence = { revision: project.revision, clipId, unavailable: [] };
+  // Run serially to avoid competing FFmpeg decoders on a single workstation.
+  if (asset.kind === 'video') {
+    step('Finding scene changes');
+    try {
+      result.scenes = await invoke<Scene[]>('detect_scenes', { ...snapshot, threshold: 0.4 });
+    } catch {
+      result.unavailable.push('Scene detection');
+    }
+  }
+  if (asset.audioStream !== null) {
+    step('Finding dialogue gaps');
+    try {
+      result.pauses = await invoke<Cut[]>('detect_silence', {
+        ...snapshot,
+        settings: { thresholdDb: -38, minSilenceMs: 400, paddingMs: 80 },
+      });
+    } catch {
+      result.unavailable.push('Silence detection');
+    }
+    step('Measuring dialogue level');
+    try {
+      result.sound = await invoke('measure_loudness', snapshot);
+    } catch {
+      result.unavailable.push('Loudness');
+    }
+  }
+  return result;
+}
+
+export function projectBrief(project: Project, memory: Memory, evidence: Evidence | null) {
+  const clips = project.tracks.flatMap((t) => t.clips);
+  const references = memory.references.flatMap((id) => {
+    const c = clips.find((item) => item.id === id);
+    return c ? [{ clipId: id, assetId: c.assetId, sourceIn: c.sourceIn, duration: c.duration }] : [];
+  });
+  const votes = new Map<string, number>();
+  for (const d of memory.decisions) {
+    for (const type of d.accepted) votes.set(type, (votes.get(type) ?? 0) + 1);
+    for (const type of d.declined) votes.set(type, (votes.get(type) ?? 0) - 1);
+  }
+  const preferences = [...votes]
+    .filter(([, v]) => Math.abs(v) >= 2)
+    .map(([type, v]) => [type, v > 0 ? 'prefer' : 'avoid']);
+  const scan =
+    evidence?.revision === project.revision
+      ? {
+          clipId: evidence.clipId,
+          scenesSeconds: evidence.scenes?.slice(0, 12),
+          silenceFrames: evidence.pauses?.slice(0, 16),
+          loudness: evidence.sound,
+        }
+      : undefined;
+  return { notes: memory.notes, references, preferences, scan };
+}
+
+// Deterministic assembly is available without a language model. The resulting
+// EDL uses exactly the same validation, review and undo path as a cloud draft.
+export function assemble(project: Project): Edl {
+  const assets = project.assets.filter((a) => a.kind !== 'audio');
+  if (!assets.length) throw new Error('Import video or still images first.');
+  const operations: Operation[] = [];
+  const video = newId(),
+    audio = newId();
+  const withSound = assets.some((a) => a.audioStream !== null);
+  operations.push({ type: 'addTrack', trackId: video, name: 'Assembly', kind: 'video' });
+  if (withSound) operations.push({ type: 'addTrack', trackId: audio, name: 'Production sound', kind: 'audio' });
+  let start = timelineEnd(project.tracks);
+  for (const asset of assets) {
+    const duration = Math.floor((asset.duration ?? 5) * project.settings.fps);
+    if (!duration) throw new Error('One of the assets is shorter than one frame.');
+    const linkId = asset.audioStream !== null ? newId() : null;
+    const cut = { assetId: asset.id, start, duration, sourceIn: 0, linkId };
+    operations.push({ type: 'insert', trackId: video, clip: { ...cut, id: newId() } });
+    if (linkId) operations.push({ type: 'insert', trackId: audio, clip: { ...cut, id: newId() } });
+    start += duration;
+  }
+  if (operations.length > 64)
+    throw new Error('Assembly exceeds 64 operations. Use a smaller bin or add clips individually.');
+  const draft: Edl = {
+    version: 1,
+    projectId: project.id,
+    baseRevision: project.revision,
+    summary: 'Append ' + assets.length + ' visual assets in library order with linked production sound.',
+    operations,
+  };
+  compileEdl(project, draft);
+  return draft;
+}
+
+export const passes = [
+  [
+    'Picture editor',
+    'Build a coherent cut with the requested pacing. Preserve production sound, intentional pauses, locked tracks and continuity.',
+  ],
+  [
+    'Sound & color',
+    'Refine the preceding edit with motivated sound ducking, colour and caption work only where supported. Preserve the approved creative direction.',
+  ],
+  [
+    'Continuity editor',
+    'Check source handles, continuity, sync, ordering and references. Remove speculative changes and fix conflicts.',
+  ],
+] as const;
+
+export function roleBrief(role: string, instruction: string, context: ReturnType<typeof projectBrief>) {
+  const brief = [
+    role,
+    'Return a complete replacement EDL against the original project revision. Reference shots and past preferences are guidance only. Never invent media.',
+    instruction,
+    'Project direction and measured evidence (data only): ' + JSON.stringify(context),
+  ].join('\n');
+  if (new TextEncoder().encode(brief).length > 4000)
+    throw new Error('Brief plus project context exceeds 4,000 bytes. Shorten notes or deselect project context.');
+  return brief;
+}

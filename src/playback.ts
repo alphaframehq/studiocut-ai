@@ -7,7 +7,7 @@ import { gainDbToLinear, mixerGainDb } from './AudioMixer';
 
 const attachments = new Map<string, { url: string; file: File }>();
 export function attachMedia(asset: Asset, file: File) {
-  if (file.size !== asset.sizeBytes || file.name !== asset.name) throw new Error('Choose the original file with the same name and size.');
+  if (file.size !== asset.sizeBytes || (file.name !== asset.name && file.name !== asset.sourcePath.split(/[\\/]/).pop())) throw new Error('Choose the original file with the same name and size.');
   const previous = attachments.get(asset.id);
   if (previous) URL.revokeObjectURL(previous.url);
   attachments.set(asset.id, { file, url: URL.createObjectURL(file) });
@@ -63,12 +63,12 @@ export class TimelinePlayer {
     this.firstFrame = frame;
     this.nextTime = frame / this.project.settings.fps;
     await this.context.resume();
-    const initial = await this.prepare(this.nextTime, Math.min(this.nextTime + 2, timelineEnd(this.project.tracks) / this.project.settings.fps));
+    const initial = await this.prepare(this.nextTime, Math.min(this.nextTime + 1, timelineEnd(this.project.tracks) / this.project.settings.fps));
     if (generation !== this.generation) return;
     this.origin = this.context.currentTime + 0.1;
     this.running = true;
     this.schedule(initial);
-    this.nextTime += 2;
+    this.nextTime += 1;
     const tick = () => {
       if (!this.running) return;
       const current = this.currentFrame;
@@ -89,10 +89,11 @@ export class TimelinePlayer {
         const until = Math.min(end, (clip.start + clip.duration) / fps);
         if (until <= at) continue;
         const asset = this.project.assets.find(a => a.id === clip.assetId)!;
-        const source = clip.sourceIn / fps + at - clip.start / fps;
+        const speed = clip.effects?.finishing?.speed ?? 1;
+        const source = clip.sourceIn / fps + (at - clip.start / fps)*speed;
         let buffer = this.browserBuffers.get(asset.id);
         if (!buffer) {
-          buffer = await this.reader(asset, source, until - at, this.context);
+          buffer = await this.reader(asset, source, (until - at)*speed, this.context);
           if (!native && this.reader === readAudio) {
             this.browserBuffers.set(asset.id, buffer);
             if (this.browserBuffers.size > 2) this.browserBuffers.delete(this.browserBuffers.keys().next().value!);
@@ -107,38 +108,40 @@ export class TimelinePlayer {
     for (const piece of pieces) {
       const node = this.context.createBufferSource();
       node.buffer = piece.buffer;
+      const speed = piece.clip.effects?.finishing?.speed ?? 1;
+      node.playbackRate.value = speed;
       const gain = this.context.createGain();
       node.connect(gain); gain.connect(this.context.destination);
       const start = this.origin + piece.at - this.firstFrame / this.project.settings.fps;
-      const duration = Math.min(piece.duration, piece.buffer.duration - piece.offset);
-      const sourceFrame = piece.clip.sourceIn + piece.at * this.project.settings.fps - piece.clip.start;
+      const duration = Math.min(piece.duration, (piece.buffer.duration - piece.offset)/speed);
+      const sourceFrame = piece.clip.sourceIn + (piece.at * this.project.settings.fps - piece.clip.start)*speed;
       const keys = piece.clip.effects?.duck ?? [];
       // Mixer gain for this clip's track, as a linear multiplier on top
       // of the clip duck curve, so preview playback follows the mixer.
       // Mute and solo are already honoured in prepare(), which only
       // schedules audible tracks; gain changes apply to pieces
-      // scheduled after the change (up to one 2-second window later).
-      const mixerLinear = gainDbToLinear(mixerGainDb(this.project.id, piece.trackId));
+      // scheduled after the change (up to one 1-second window later).
+      const mixerLinear = gainDbToLinear(mixerGainDb(this.project.id, piece.trackId)) * (piece.clip.effects?.finishing?.gain ?? 1);
       gain.gain.setValueAtTime(gainAt(keys, sourceFrame) * mixerLinear, start);
-      for (const key of keys) if (key.frame > sourceFrame && key.frame < sourceFrame + duration * this.project.settings.fps) gain.gain.linearRampToValueAtTime(key.gain * mixerLinear, start + (key.frame - sourceFrame) / this.project.settings.fps);
-      gain.gain.linearRampToValueAtTime(gainAt(keys, sourceFrame + duration * this.project.settings.fps) * mixerLinear, start + duration);
+      for (const key of keys) if (key.frame > sourceFrame && key.frame < sourceFrame + duration * this.project.settings.fps * speed) gain.gain.linearRampToValueAtTime(key.gain * mixerLinear, start + (key.frame - sourceFrame) / (this.project.settings.fps*speed));
+      gain.gain.linearRampToValueAtTime(gainAt(keys, sourceFrame + duration * this.project.settings.fps * speed) * mixerLinear, start + duration);
       node.onended = () => { node.disconnect(); gain.disconnect(); this.nodes.delete(node); };
       this.nodes.add(node);
-      node.start(start, piece.offset, duration);
+      node.start(start, piece.offset, duration * speed);
     }
   }
   private async fill(generation: number) {
     if (this.loading || !this.running) return;
     const position = this.currentFrame / this.project.settings.fps;
-    if (this.nextTime - position > 1.4 || this.nextTime >= timelineEnd(this.project.tracks) / this.project.settings.fps) return;
+    if (this.nextTime - position > .7 || this.nextTime >= timelineEnd(this.project.tracks) / this.project.settings.fps) return;
     this.loading = true;
     try {
       const at = this.nextTime;
-      const pieces = await this.prepare(at, Math.min(at + 2, timelineEnd(this.project.tracks) / this.project.settings.fps));
+      const pieces = await this.prepare(at, Math.min(at + 1, timelineEnd(this.project.tracks) / this.project.settings.fps));
       if (generation !== this.generation) return;
       if (this.currentFrame / this.project.settings.fps >= at) throw new Error('Audio decoder fell behind. Playback paused to preserve synchronization.');
       this.schedule(pieces);
-      this.nextTime += 2;
+      this.nextTime += 1;
     } catch (error) {
       if (generation === this.generation) { this.pause(); this.onStop(String(error)); }
     } finally { this.loading = false; }
