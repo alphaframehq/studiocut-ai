@@ -19,6 +19,48 @@ use std::{
 use uuid::Uuid;
 mod segments;
 
+/// On the private export snapshot only. Keep the original clip layout so
+/// stem zero, gaps and end time match the picture even for sparse dialogue.
+pub fn isolate_stem(project: &mut Project, track_id: Uuid) -> Result<(), String> {
+    project.validate()?;
+    if !project.tracks.iter().any(|t| {
+        t.id == track_id
+            && t.kind == "audio"
+            && !t.clips.is_empty()
+            && filtergraph::enabled(t, &project.tracks)
+    }) {
+        return Err("Choose an enabled audio track with clips".into());
+    }
+    for track in &mut project.tracks {
+        track.muted = track.id != track_id;
+        track.solo = false;
+    }
+    Ok(())
+}
+
+fn stem_clips(project: &Project) -> Result<std::collections::HashSet<Uuid>, String> {
+    let mut enabled = project
+        .tracks
+        .iter()
+        .filter(|t| !t.clips.is_empty() && filtergraph::enabled(t, &project.tracks));
+    let track = enabled.next().ok_or("The stem has no audio")?;
+    if enabled.next().is_some() || track.kind != "audio" || track.clips.len() > segments::LIMIT {
+        return Err("Select one audio track with up to 128 clips for WAV delivery".into());
+    }
+    if track.clips.iter().any(|c| {
+        c.effects
+            .as_ref()
+            .and_then(|e| e.finishing.as_ref())
+            .is_some_and(|f| f.auto_duck)
+    }) {
+        return Err(
+            "A solo stem cannot preserve sidechain ducking. Use explicit gain automation first."
+                .into(),
+        );
+    }
+    Ok(track.clips.iter().map(|c| c.id).collect())
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -135,6 +177,9 @@ impl ExportManager {
     ) -> Result<Snapshot, String> {
         project.validate()?;
         settings.validate()?;
+        if settings.is_stem() {
+            stem_clips(&project)?;
+        }
         let expected_scenes = crate::scene_frames::requirements(&project, &settings)?;
         match &scenes {
             Some(lease) if !expected_scenes.is_empty() => lease.verify(&project, &settings)?,
@@ -314,7 +359,9 @@ impl ExportManager {
         let segmented = ranges.len() > 1;
         // Probe before spending time/disk on segment intermediates. A master
         // request is a codec contract, never a request for hardware fallback.
-        let encoder = if settings.is_master() {
+        let encoder = if settings.is_stem() {
+            "pcm_f32le".to_owned()
+        } else if settings.is_master() {
             self.update(id, |s| {
                 s.disclosure =
                     "Probing ProRes 422 Standard and 24-bit PCM in MOV at the selected canvas."
@@ -381,7 +428,13 @@ impl ExportManager {
         } else {
             crate::scene_frames::SceneSources::new()
         };
-        let (inputs, proxy_clips, total_clips) = if segmented {
+        let (inputs, proxy_clips, total_clips) = if settings.is_stem() {
+            let audio = segments::bed_project(project, &stem_clips(project)?);
+            let end = ranges.last().ok_or("Empty stem")?.end;
+            let compiled = filtergraph::compile_beds(&audio, settings, None, end)?;
+            fs::write(root.join("graph.txt"), &compiled.graph).map_err(|e| e.to_string())?;
+            (compiled.inputs, 0, compiled.total_clips)
+        } else if segmented {
             self.update(id, |s| {
                 s.state = "rendering".into();
                 s.disclosure = format!("Rendering {} bounded ranges to lossless temporary picture/PCM. Final video and audio encode runs once.", ranges.len());
@@ -425,7 +478,9 @@ impl ExportManager {
         self.update(id, |s| {
             s.encoder = Some(encoder.clone());
             s.state = "rendering".into();
-            s.disclosure = if settings.is_master() {
+            s.disclosure = if settings.is_stem() {
+                "Solo track · 48 kHz stereo float WAV · track gain and clip processing before master limiter.".into()
+            }else if settings.is_master() {
                 "ProRes 422 Standard MOV · 10-bit 4:2:2 codec · stereo 48 kHz 24-bit PCM. The existing 8-bit compositing pipeline remains unchanged; not HDR or a color-managed master.".into()
             } else if encoder == "libx264" && settings.encoder != "libx264" {
                 format!("Hardware encoder unavailable. Export is using libx264 CPU fallback.{proxy_note}")
@@ -457,8 +512,19 @@ impl ExportManager {
                 "1",
             ])
             .args(&inputs)
-            .args(filter_complex)
-            .args([
+            .args(filter_complex);
+        if settings.is_stem() {
+            command.args([
+                "-map",
+                "[aout]",
+                "-vn",
+                "-c:a",
+                "pcm_f32le",
+                "-rf64",
+                "auto",
+            ]);
+        } else {
+            command.args([
                 "-map",
                 "[vout]",
                 "-map",
@@ -470,16 +536,18 @@ impl ExportManager {
                 "-pix_fmt",
                 settings.output_pixel_format(),
             ]);
-        if settings.is_master() {
-            command.args(["-profile:v", "2", "-c:a", "pcm_s24le"]);
-        } else {
-            command.args(["-c:a", "aac", "-b:a", "192k"]);
-        }
-        if encoder == "libx264" {
-            command.args(["-preset", "veryfast", "-crf", "20"]);
-        }
-        if encoder == "hevc_videotoolbox" {
-            command.args(["-tag:v", "hvc1"]);
+            if settings.is_master() {
+                command.args(["-profile:v", "2", "-c:a", "pcm_s24le"]);
+            } else {
+                command.args(["-c:a", "aac", "-b:a", "192k"]);
+            }
+            if encoder == "libx264" {
+                command.args(["-preset", "veryfast", "-crf", "20"]);
+            }
+            if encoder == "hevc_videotoolbox" {
+                command.args(["-tag:v", "hvc1"]);
+            }
+            command.args(["-r", &settings.fps.to_string(), "-movflags", "+faststart"]);
         }
         command
             .args([
@@ -489,10 +557,6 @@ impl ExportManager {
                 "2",
                 "-t",
                 &format!("{duration:.8}"),
-                "-r",
-                &settings.fps.to_string(),
-                "-movflags",
-                "+faststart",
                 "-progress",
                 "pipe:1",
                 "-stats_period",
@@ -1054,6 +1118,23 @@ pub fn validate_output(
     let streams = data["streams"]
         .as_array()
         .ok_or("FFprobe streams missing")?;
+    if settings.is_stem() {
+        let expected = (duration * 48000.0).round() as u64;
+        if streams.len() != 1
+            || data["format"]["format_name"] != "wav"
+            || streams[0]["codec_type"] != "audio"
+            || streams[0]["codec_name"] != "pcm_f32le"
+            || streams[0]["sample_rate"] != "48000"
+            || streams[0]["channels"] != 2
+            || streams[0]["time_base"] != "1/48000"
+            || streams[0]["duration_ts"].as_u64() != Some(expected)
+        {
+            return Err(format!(
+                "WAV stem must contain exactly {expected} stereo float samples at 48 kHz"
+            ));
+        }
+        return Ok(());
+    }
     let video = streams
         .iter()
         .find(|s| s["codec_type"] == "video")

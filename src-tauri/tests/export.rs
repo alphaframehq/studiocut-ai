@@ -1128,3 +1128,55 @@ fn prores_master_requires_original_mov_and_publishes_verified_422_pcm() {
         .contains("overwrite"));
     assert_eq!(fs::read(output).unwrap(), bytes);
 }
+
+#[test]
+fn stem_export_isolated_full_duration_float_pcm_before_master() {
+    use studiocut_ai::render::isolate_stem;
+    let root = tempfile::tempdir().unwrap();
+    let mut original = fixture(root.path());
+    original.tracks[1].clips[0].effects = None;
+    original.tracks[1].clips[0].duration = 12;
+    original.validate().unwrap();
+    let settings = ExportSettings {
+        encoder: "pcm_f32le".into(),
+        container: "wav".into(),
+        ..settings()
+    };
+    let manager = ExportManager::default();
+    let out = root.path().join("track.wav");
+    assert!(manager
+        .start(original.clone(), out.clone(), settings.clone())
+        .is_err());
+    let mut snapshot = original.clone();
+    assert!(isolate_stem(&mut snapshot, original.tracks[0].id).is_err());
+    isolate_stem(&mut snapshot, original.tracks[2].id).unwrap();
+    assert!(manager
+        .start(snapshot, out.clone(), settings.clone())
+        .unwrap_err()
+        .contains("sidechain"));
+    let mut snapshot = original.clone();
+    isolate_stem(&mut snapshot, original.tracks[1].id).unwrap();
+    assert!(!original.tracks[0].muted);
+    let job = manager
+        .start(snapshot.clone(), out.clone(), settings.clone())
+        .unwrap();
+    let result = wait(&manager, job.id);
+    assert_eq!(result.state, "completed", "{result:?}");
+    let decoded = Command::new(ffmpeg_path())
+        .args(["-v", "error", "-i"])
+        .arg(&out)
+        .args(["-f", "f32le", "-"])
+        .output()
+        .unwrap();
+    assert!(decoded.status.success());
+    let samples: Vec<f32> = decoded
+        .stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert_eq!(samples.len(), 48000 * 2);
+    assert!(samples[..18000].iter().all(|v| *v == 0.0));
+    assert!(samples[22000..54000].iter().any(|v| v.abs() > 0.01));
+    assert!(samples[59000..].iter().all(|v| *v == 0.0));
+    assert!(manager.start(snapshot, out, settings).is_err());
+}

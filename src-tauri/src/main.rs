@@ -1604,14 +1604,14 @@ async fn choose_export_path(
     app: tauri::AppHandle,
     container: String,
 ) -> Result<Option<String>, String> {
-    if !matches!(container.as_str(), "mp4" | "mov") {
-        return Err("Choose MP4 or MOV".into());
+    if !matches!(container.as_str(), "mp4" | "mov" | "wav") {
+        return Err("Choose MP4, MOV or WAV".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let choice = app
             .dialog()
             .file()
-            .add_filter("Video", &[container.as_str()])
+            .add_filter("Media", &[container.as_str()])
             .set_file_name(format!("StudioCut.{container}"))
             .blocking_save_file();
         choice
@@ -1692,10 +1692,11 @@ fn export_start(
     output: String,
     mut settings: studiocut_ai::filtergraph::ExportSettings,
     scene_token: Option<uuid::Uuid>,
+    stem_track_id: Option<uuid::Uuid>,
 ) -> Result<studiocut_ai::render::Snapshot, String> {
     license_gate(&app)?;
     use tauri::Manager;
-    let project = state
+    let mut project = state
         .0
         .lock()
         .map_err(|e| e.to_string())?
@@ -1703,6 +1704,17 @@ fn export_start(
         .ok_or("No project is open")?;
     if project.id != project_id || project.revision != revision {
         return Err("Project changed; reopen export".into());
+    }
+    match (settings.is_stem(), stem_track_id) {
+        (true, Some(track_id)) if scene_token.is_none() => {
+            studiocut_ai::render::isolate_stem(&mut project, track_id)?
+        }
+        (false, None) => {}
+        _ => {
+            return Err(
+                "WAV stem delivery requires one enabled audio track and no scene lease".into(),
+            )
+        }
     }
     project
         .render_settings

@@ -5,6 +5,7 @@ import { publishJob } from './jobRegistry';
 import type { NativeExportJob } from './nativeExportObserver';
 
 export type SceneExportSettings = {
+  stemTrackId?: string;
   height: number; fps: number; aspect: string; fill: string; useProxy: boolean;
   container: string; encoder: string; trackGains: Record<string, number>;
   faceTracks: Record<string, {tSeconds:number; focusX:number; focusY:number}[]>;
@@ -49,6 +50,10 @@ export async function startSceneAwareExport(
   output: string,
   settings: SceneExportSettings,
 ): Promise<NativeExportJob> {
+  if(settings.stemTrackId){
+    const {stemTrackId,...wav}=settings;
+    return invoke<NativeExportJob>('export_start',{projectId:project.id,revision:project.revision,output,settings:wav,stemTrackId});
+  }
   const scenes=activeSceneAssets(project);
   const params={projectId:project.id,revision:project.revision,output,settings};
   if (!scenes.length) return invoke<NativeExportJob>('export_start',params);

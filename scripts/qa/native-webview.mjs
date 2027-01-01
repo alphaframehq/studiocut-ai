@@ -218,11 +218,22 @@ try {
     await page.getByLabel('Absolute output path',{exact:true}).fill(file);
     await page.getByRole('button',{name:'Add to queue',exact:true}).click();
   }
+  const stemPath=path.join(root,'dialogue.wav');
+  await page.getByText('Audio stems and subtitles',{exact:true}).click();
+  const stemId=saved.tracks.find(t=>t.kind==='audio').id;
+  await page.getByLabel('Stem track',{exact:true}).selectOption(stemId);
+  await page.getByLabel('Stem output path',{exact:true}).fill(stemPath);
+  await page.getByRole('button',{name:'Queue stem',exact:true}).click();
   await page.getByRole('button',{name:'Start queue',exact:true}).click();
-  await expect(page.getByLabel('Delivery queue')).toContainText('2 queued outputs completed.',{timeout:180000});
+  await expect(page.getByLabel('Delivery queue')).toContainText('3 queued outputs completed.',{timeout:180000});
   const batchFinal = await invoke('export_status',{id:null,after:null});
   assert.equal(batchFinal.state,'completed');
-  assert.equal(path.normalize(batchFinal.output),path.normalize(batchPaths[1]));
+  assert.equal(path.normalize(batchFinal.output),path.normalize(stemPath));
+  const stem=JSON.parse(run(process.env.FFPROBE_PATH,['-v','error','-show_streams','-of','json',stemPath]));
+  assert.equal(stem.streams.length,1);
+  assert.equal(stem.streams[0].codec_name,'pcm_f32le');
+  assert.equal(stem.streams[0].channels,2);
+  assert.equal(Number(stem.streams[0].duration_ts),96000);
   const queued = batchPaths.map(file=>JSON.parse(run(process.env.FFPROBE_PATH,[
     '-v','error','-count_frames','-show_entries','stream=codec_type,duration,nb_read_frames','-of','json',file
   ])));
@@ -231,7 +242,7 @@ try {
     assert(Math.abs(Number(info.streams.find(s=>s.codec_type==='audio').duration)-2)<.1);
   }
   assert.deepEqual(JSON.parse(await fs.readFile(projectPath,'utf8')),saved);
-  await fs.writeFile(path.join(outputArtifacts,'queue-result.json'),JSON.stringify(queued,null,2));
+  await fs.writeFile(path.join(outputArtifacts,'queue-result.json'),JSON.stringify({queued,stem},null,2));
 
   // The final delivery exercises the dynamic 3D scene in the same real editor.
   // Generate a moving object in the inspector over the existing picture,

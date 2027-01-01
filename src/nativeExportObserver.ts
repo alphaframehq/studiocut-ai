@@ -21,7 +21,7 @@ function status(job:NativeExportJob):JobStatus {
 }
 function report(job:NativeExportJob) {
   const requested=useNativeExportJob.getState().cancellationRequested===job.id;
-  publishJob({id:registryId(job.id),projectId:owners.get(job.id)??null,label:'Video export',mutatesProject:false,status:status(job),progress:job.progress,
+  publishJob({id:registryId(job.id),projectId:owners.get(job.id)??null,label:job.output?.toLowerCase().endsWith('.wav')?'Audio stem':'Video export',mutatesProject:false,status:status(job),progress:job.progress,
     detail:[job.state,job.output,job.error||job.disclosure,requested&&active(job)?'Cancellation requested; waiting for renderer.':''].filter(Boolean).join(' · '),
     updatedAt:job.timestamp,cancel:active(job)&&!requested?()=>cancelNativeExport(job.id):undefined});
 }

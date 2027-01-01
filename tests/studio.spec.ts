@@ -668,13 +668,11 @@ test('named scenes follow saved markers and direction import requires review on 
   expect(JSON.stringify(data)).not.toContain('/media/take');
   await button(page, 'Clear project memory').click();
   const upload = (value: any) =>
-    page
-      .getByLabel('Load direction')
-      .setInputFiles({
-        name: 'direction.json',
-        mimeType: 'application/json',
-        buffer: Buffer.from(JSON.stringify(value)),
-      });
+    page.getByLabel('Load direction').setInputFiles({
+      name: 'direction.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify(value)),
+    });
   await upload({ ...data, revision: 0 });
   await expect(page.getByText(/Open the matching project/)).toBeVisible();
   await upload({
@@ -815,4 +813,86 @@ test('stopping the scan during an analysis drops late results before the next co
     await page.evaluate(() => (window as any).calls.filter((c: any) => c.cmd === 'detect_silence')),
   ).toHaveLength(0);
   await expect(page.locator('.scan-report')).toHaveCount(0);
+});
+
+test('stem sends the chosen track on the current revision separately from native settings', async ({
+  page,
+}) => {
+  await native(page);
+  await button(page, 'Append to timeline').click();
+  await button(page, 'Export').click();
+  await page.getByText('Audio stems and subtitles', { exact: true }).click();
+  const id = await page.getByLabel('Stem track', { exact: true }).selectOption({ index: 1 });
+  await page.getByLabel('Stem output path').fill('/dialogue.wav');
+  await button(page, 'Queue stem').click();
+  await expect(page.getByLabel('Delivery queue')).toContainText('WAV · Audio 1');
+  await button(page, 'Start queue').click();
+  await expect
+    .poll(() => page.evaluate(() => (window as any).calls.find((c: any) => c.cmd === 'export_start')?.args))
+    .toMatchObject({
+      projectId: project.id,
+      revision: 2,
+      stemTrackId: id[0],
+      output: '/dialogue.wav',
+      settings: { useProxy: false, container: 'wav', encoder: 'pcm_f32le' },
+    });
+  const settings = await page.evaluate(
+    () => (window as any).calls.find((c: any) => c.cmd === 'export_start').args.settings,
+  );
+  expect(settings).not.toHaveProperty('stemTrackId');
+  await expect(page.getByLabel('Delivery queue')).toContainText('Queue stopped');
+});
+
+test('SRT export keeps trimmed Hindi text on timeline time, omits muted words and strips presentation', async ({
+  page,
+}) => {
+  const track = {
+    kind: 'caption',
+    id: '123e4567-e89b-42d3-a456-426614174005',
+    name: 'Speech',
+    muted: false,
+    solo: false,
+    locked: false,
+    clips: [
+      {
+        id: '123e4567-e89b-42d3-a456-426614174006',
+        assetId: project.assets[0].id,
+        sourceIn: 15,
+        duration: 25,
+        start: 38,
+        linkId: null,
+        caption: {
+          preset: 'minimal',
+          timing: 'word',
+          words: [
+            { start: 1, end: 13, text: 'Early' },
+            { start: 15, end: 30, text: 'नमस्ते' },
+            { start: 30, end: 40, text: 'भारत' },
+            { start: 40, end: 45, text: 'Late' },
+          ],
+        },
+      },
+    ],
+  };
+  const muted = {
+    ...track,
+    id: '123e4567-e89b-42d3-a456-426614174007',
+    muted: true,
+    clips: [{ ...track.clips[0], id: '123e4567-e89b-42d3-a456-426614174008' }],
+  };
+  await page.goto('/');
+  await page
+    .getByLabel('Open project file')
+    .setInputFiles({
+      name: 'titles.studiocut',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({ ...project, tracks: [track, muted] })),
+    });
+  await button(page, 'Export').click();
+  await page.getByText('Audio stems and subtitles', { exact: true }).click();
+  const pending = page.waitForEvent('download');
+  await button(page, 'Download subtitles (.srt)').click();
+  const file = await pending;
+  const body = Buffer.concat(await (await file.createReadStream()).toArray()).toString();
+  expect(body).toBe('1\r\n00:00:01,520 --> 00:00:02,520\r\nनमस्ते भारत\r\n');
 });

@@ -75,6 +75,9 @@ impl Default for ExportSettings {
     }
 }
 impl ExportSettings {
+    pub fn is_stem(&self) -> bool {
+        self.container == "wav" && self.encoder == "pcm_f32le"
+    }
     pub fn is_master(&self) -> bool {
         self.encoder == "prores_ks"
     }
@@ -89,20 +92,24 @@ impl ExportSettings {
         if self.is_master() && (self.container != "mov" || self.use_proxy) {
             return Err("ProRes 422 master requires a MOV container and original media (proxy export disabled).".into());
         }
-        if !["mp4", "mov"].contains(&self.container.as_str())
+        if self.is_stem() && self.use_proxy {
+            return Err("WAV stems require original media".into());
+        }
+        if (!self.is_stem() && !["mp4", "mov"].contains(&self.container.as_str()))
             || !([360, 1080, 2160].contains(&self.height)
                 || (self.aspect == "vertical" && self.height == 1920))
             || ![24, 25, 30, 50, 60].contains(&self.fps)
-            || ![
-                "auto",
-                "libx264",
-                "h264_nvenc",
-                "hevc_videotoolbox",
-                "h264_amf",
-                "h264_qsv",
-                "prores_ks",
-            ]
-            .contains(&self.encoder.as_str())
+            || (!self.is_stem()
+                && ![
+                    "auto",
+                    "libx264",
+                    "h264_nvenc",
+                    "hevc_videotoolbox",
+                    "h264_amf",
+                    "h264_qsv",
+                    "prores_ks",
+                ]
+                .contains(&self.encoder.as_str()))
             || !["landscape", "vertical", "square"].contains(&self.aspect.as_str())
             || !["fit", "cover"].contains(&self.fill.as_str())
             || self.track_gains.values().any(|gain| !gain.is_finite())

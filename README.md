@@ -28,7 +28,7 @@ Review the consent controls before using a cloud service.
 5. Choose a model and save its credential. OpenAI's `gpt-6.3-astra` uses the Responses API. Gemini Live takes typed questions, returns a transcript and optional spoken playback, and can transfer a response to an editable brief. It uses a separate single-use token. Questions and approved context go to Gemini. In whole-project scope you can opt in to send an ungraded source image or share up to 12 playback frames over one minute. These images can include details hidden by masks or crops. Microphone input is disabled. Provider availability and billing depend on your account.
 6. Generate one proposal or assign supported provider/model targets separately to picture, sound/color and continuity before running the three sequential crew passes. Each pass revises a complete EDL against the original revision. Review any successful pass, including after an interruption. Stopping takes effect after the current request. New edits invalidate old proposals. Inspect the operation list and approve the changes you want. Use undo to restore the previous timeline.
 7. In **Finish**, add a fade to the selected picture or overlap a lower layer for a dissolve. Check active picture and sound coverage in **Review** and jump to gaps. Set named scene boundaries there for later Director passes.
-8. Open Export and verify canvas, frame rate and output file. Use a 360p review copy for quick feedback. For multiple files, add up to eight distinct paths to the session queue and choose **Start queue**. Edits clear pending outputs. Cancellation or failure stops the batch. Check the finished render for grading, audio processing and sync.
+8. Open Export and verify canvas, frame rate and output file. Use a 360p review copy for quick feedback. For multiple files, add up to eight distinct paths to the session queue and choose **Start queue**. Edits clear pending outputs. Cancellation or failure stops the batch. Under **Audio stems and subtitles**, save enabled captions as plain SRT or queue an original-media stereo float WAV per enabled track. WAV preserves timeline gaps, clip processing and track gain before the master limiter. Tracks with automatic ducking or over 128 clips require a separate finishing pass. Check the finished render for grading, audio processing and sync.
 
 Browser preview imports supported local media up to 64 MB and three minutes per file. Browser stream metadata is provisional. Reattach originals after reopening. Use the desktop app for verified FFprobe metadata, model requests, long footage, FFmpeg analysis and rendering.
 
@@ -155,8 +155,7 @@ only needed for GPU transcription), then download one GGML model file:
 | medium.en | 1.4 GB | Near-best accuracy, slower | [ggml-medium.en.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.en.bin) |
 | large-v3 | 2.9 GB | Best accuracy; multilingual | [ggml-large-v3.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin) |
 
-Start with `tiny.en`: it is the smallest download and transcribes
-English well enough to try the feature. Point the app at the binary
+For English, start with *tiny.en*. For Hindi or Hinglish, choose the multilingual [base](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin) or [small](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin) model. Test mixed-language names and timings before approval. See the [optional tools and licensing review](docs/OPTIONAL_TOOLS.md). Point the app at the binary
 and the model file in Settings → Transcription.
 
 No download is needed for cloud transcription: set an API key in
