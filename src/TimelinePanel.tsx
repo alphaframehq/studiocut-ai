@@ -1,5 +1,31 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Pause, Play, Scissors, Undo2, Redo2, Trash2 } from 'lucide-react';
+import {
+  Pause,
+  Play,
+  Scissors,
+  Undo2,
+  Redo2,
+  Trash2,
+  Magnet,
+  SkipBack,
+  SkipForward,
+  ChevronLeft,
+  ChevronRight,
+  BookmarkPlus,
+  Maximize,
+  Lock,
+  Unlock,
+  VolumeX,
+  Headphones,
+  Link2,
+  Film,
+  AudioLines,
+  Captions,
+  MousePointer2,
+  Layers,
+} from 'lucide-react';
+import { ClipArt } from './ClipArt';
+import { timecode } from './sequence';
 import { useProject } from './store';
 import { newId, timelineEnd, type Clip, type Track } from './timeline';
 
@@ -21,6 +47,7 @@ export function Timeline() {
     replaceTracks,
   } = useProject();
   const [handles, setHandles] = useState(6);
+  const [snapping, setSnapping] = useState(true);
   const [razor, setRazor] = useState(false);
   const [zoom, setZoom] = useState(36);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -65,8 +92,16 @@ export function Timeline() {
         const amount = event.shiftKey ? project.settings.fps : 1;
         seek(Math.min(end, Math.round(frame) + (event.key === 'ArrowLeft' ? -amount : amount)));
       }
+      if (event.key === 'Home' || event.key === 'End') {
+        event.preventDefault();
+        seek(event.key === 'Home' ? 0 : end);
+      }
       if (event.repeat) return;
-      if (selected && letter === 's') void edit({ type: 'split', clipId: selected, frame: Math.round(frame) });
+      if (letter === 'n') setSnapping((v) => !v);
+      if (letter === 'v') setRazor(false);
+      if (letter === 'c') setRazor(true);
+      if (selected && letter === 's')
+        void edit({ type: 'split', clipId: selected, frame: Math.round(frame) });
       if (letter === 'm') {
         event.preventDefault();
         void addMarker(frame);
@@ -78,7 +113,7 @@ export function Timeline() {
   }, [project, frame, selected, undo, edit, seek, busy, addMarker]);
   useEffect(() => {
     const viewport = scrollRef.current;
-    if (!viewport || !project || (!playing && !selected)) return;
+    if (!viewport || !project) return;
     const x = (frame / project.settings.fps) * zoom;
     if (x < viewport.scrollLeft || x > viewport.scrollLeft + viewport.clientWidth - 165)
       viewport.scrollLeft = Math.max(0, x - 40);
@@ -86,14 +121,29 @@ export function Timeline() {
   const edges = useMemo(
     () =>
       [
-        ...new Set(project?.tracks.flatMap((t) => t.clips.flatMap((c) => [c.start, c.start + c.duration])) ?? []),
+        ...new Set(
+          project?.tracks.flatMap((t) => t.clips.flatMap((c) => [c.start, c.start + c.duration])) ?? [],
+        ),
       ].sort((a, b) => a - b),
     [project],
   );
-  if (!project) return null;
-  const fps = project.settings.fps;
-  const end = timelineEnd(project.tracks);
+  const index = useMemo(() => {
+    const locked = new Set<string>();
+    for (const t of project?.tracks ?? [])
+      if (t.locked) for (const c of t.clips) locked.add(c.linkId || c.id);
+    return { locked, assets: new Map(project?.assets.map((a) => [a.id, a])) };
+  }, [project]);
+  const end = project ? timelineEnd(project.tracks) : 0;
+  const fps = project?.settings.fps ?? 30;
   const width = Math.max(1, (end / fps + 5) * zoom);
+  const isLocked = (c: Clip) => index.locked.has(c.linkId || c.id);
+  // Frame ticks move a CSS playhead without rebuilding every clip and handle.
+  const rows = useMemo(
+    () => project?.tracks.map(row),
+    [project, busy, drag, selected, razor, snapping, zoom, index],
+  );
+  if (!project) return null;
+
   const interval = Math.max(1, Math.ceil(60 / zoom), Math.ceil(end / fps / 1000));
 
   const clip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === selected);
@@ -107,10 +157,6 @@ export function Timeline() {
       operations: [{ type, clipId: clip.id, frames: handles }],
     });
   }
-  const isLocked = (c: Clip) =>
-    project.tracks.some(
-      (t) => t.locked && t.clips.some((other) => other.id === c.id || (c.linkId && other.linkId === c.linkId)),
-    );
   function begin(event: React.PointerEvent, c: Clip, edge?: 'in' | 'out') {
     if (busy || isLocked(c)) return;
     event.stopPropagation();
@@ -134,15 +180,20 @@ export function Timeline() {
     let current = d.original + Math.round(((event.clientX - d.x) / zoom) * fps);
     // Snap-to-edge: clip edges magnetise to other clips, the playhead and 0.
     const clip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === d.id);
-    const points = new Set<number>([0, Math.round(frame)]);
+    const points = new Set<number>([
+      0,
+      Math.round(useProject.getState().frame),
+      ...project.markers.map((m) => m.frame),
+    ]);
     for (const t of project.tracks)
       for (const c of t.clips) {
         if (clip && (c.id === clip.id || (clip.linkId !== null && c.linkId === clip.linkId))) continue;
         points.add(c.start);
         points.add(c.start + c.duration);
       }
-    const threshold = Math.max(2, Math.round((8 / zoom) * fps));
+    const threshold = Math.round((8 / zoom) * fps);
     const snap = (value: number) => {
+      if (!snapping || event.altKey || Math.abs(event.clientX - d.x) < 2) return value;
       let best = value,
         distance = threshold;
       for (const p of points)
@@ -162,8 +213,8 @@ export function Timeline() {
   function zoomToFit() {
     const el = scrollRef.current;
     if (!el || !project) return;
-    const seconds = end / fps + 5;
-    const available = Math.max(200, el.clientWidth - 150);
+    const seconds = Math.max(1, end / fps);
+    const available = Math.max(200, el.clientWidth - 174);
     el.scrollLeft = 0;
     setZoom(Math.min(120, Math.max(0.01, available / seconds)));
   }
@@ -183,18 +234,35 @@ export function Timeline() {
     return (
       <div className={`track-row ${track.locked ? 'track-locked' : ''}`} key={track.id}>
         <div className="track-head">
-          <strong>{track.name}</strong>
-          <span>{track.kind}</span>
+          <strong>
+            {track.kind === 'audio' ? (
+              <AudioLines size={13} />
+            ) : track.kind === 'video' ? (
+              <Film size={13} />
+            ) : (
+              <Captions size={13} />
+            )}
+            {track.name}
+          </strong>
           <div>
             {(['muted', 'solo', 'locked'] as const).map((flag) => (
               <button
                 key={flag}
                 disabled={busy || (track.locked && flag !== 'locked')}
                 aria-label={`${flag === 'muted' ? 'Mute' : flag === 'solo' ? 'Solo' : 'Lock'} ${track.name}`}
+                title={flag === 'muted' ? 'Mute' : flag === 'locked' ? 'Lock' : 'Solo'}
                 aria-pressed={track[flag]}
                 onClick={() => void edit({ type: 'toggle', trackId: track.id, flag })}
               >
-                {flag === 'muted' ? 'M' : flag === 'solo' ? 'S' : 'L'}
+                {flag === 'muted' ? (
+                  <VolumeX size={13} />
+                ) : flag === 'solo' ? (
+                  <Headphones size={13} />
+                ) : track.locked ? (
+                  <Lock size={13} />
+                ) : (
+                  <Unlock size={13} />
+                )}
               </button>
             ))}
           </div>
@@ -204,7 +272,12 @@ export function Timeline() {
           style={{ width, flexGrow: 1 }}
           onClick={(event) => {
             if (event.target === event.currentTarget)
-              seek(((event.clientX - event.currentTarget.getBoundingClientRect().left) / zoom) * fps);
+              seek(
+                Math.min(
+                  end,
+                  ((event.clientX - event.currentTarget.getBoundingClientRect().left) / zoom) * fps,
+                ),
+              );
           }}
           onDragOver={(event) => event.preventDefault()}
           onDrop={(event) => {
@@ -217,13 +290,15 @@ export function Timeline() {
                 trackId: track.id,
                 start: Math.max(
                   0,
-                  Math.round(((event.clientX - event.currentTarget.getBoundingClientRect().left) / zoom) * fps),
+                  Math.round(
+                    ((event.clientX - event.currentTarget.getBoundingClientRect().left) / zoom) * fps,
+                  ),
                 ),
               });
           }}
         >
           {track.clips.map((c) => {
-            const asset = project.assets.find((a) => a.id === c.assetId)!;
+            const asset = index.assets.get(c.assetId)!;
             const d = drag?.id === c.id ? drag : null;
             const start = d && d.edge !== 'out' ? d.current : c.start;
             const duration =
@@ -237,6 +312,13 @@ export function Timeline() {
                 key={c.id}
                 className={`timeline-clip ${track.kind} ${selected === c.id ? 'selected' : ''}`}
                 style={{ left: (start / fps) * zoom, width: Math.max(4, (duration / fps) * zoom) }}
+                onDoubleClick={() => {
+                  if (!razor) {
+                    useProject.setState({ selected: c.id });
+                    seek(c.start);
+                    location.hash = '/inspector';
+                  }
+                }}
                 onPointerDown={(event) => begin(event, c)}
                 onPointerMove={move}
                 onPointerUp={finish}
@@ -265,14 +347,19 @@ export function Timeline() {
                   aria-label={`Select ${asset.name} on ${track.name} at frame ${c.start}`}
                   onClick={() => useProject.setState({ selected: c.id })}
                 >
-                  {c.linkId ? '↔ ' : ''}
-                  {c.caption
-                    ? c.caption.words
-                        .filter((w) => w.end > c.sourceIn && w.start < c.sourceIn + c.duration)
-                        .map((w) => w.text)
-                        .join(' ')
-                    : asset.name}
-                  <small>{c.duration} frames</small>
+                  {track.kind !== 'caption' && (
+                    <ClipArt asset={asset} clip={c} fps={fps} audio={track.kind === 'audio'} />
+                  )}
+                  <span className="clip-name">
+                    {c.linkId && <Link2 size={12} />}
+                    {c.caption
+                      ? c.caption.words
+                          .filter((w) => w.end > c.sourceIn && w.start < c.sourceIn + c.duration)
+                          .map((w) => w.text)
+                          .join(' ')
+                      : asset.name}
+                    <small>{timecode(c.duration, fps)}</small>
+                  </span>
                 </button>
                 <button
                   className="trim-handle out"
@@ -295,7 +382,7 @@ export function Timeline() {
               </div>
             );
           })}
-          <div className="playhead-line" style={{ left: (frame / fps) * zoom }} />
+          <div className="playhead-line" style={{ left: 'var(--frame-offset)' }} />
         </div>
       </div>
     );
@@ -304,6 +391,7 @@ export function Timeline() {
     <section className="editing-timeline" aria-label="Timeline editor">
       <div className="timeline-toolbar">
         <strong>
+          <Layers size={15} />
           Timeline <span>· {project.tracks.length} tracks</span>
         </strong>
         <button aria-label="Undo" disabled={busy || !history.past.length} onClick={() => void undo()}>
@@ -312,7 +400,28 @@ export function Timeline() {
         <button aria-label="Redo" disabled={busy || !history.future.length} onClick={() => void undo(true)}>
           <Redo2 size={15} />
         </button>
-        <button aria-label="Razor tool" aria-pressed={razor} onClick={() => setRazor(!razor)}>
+        <button
+          aria-label="Selection tool"
+          title="Select and move (V)"
+          aria-pressed={!razor}
+          onClick={() => setRazor(false)}
+        >
+          <MousePointer2 size={15} />
+        </button>
+        <button
+          aria-label="Snapping"
+          title="Snap to edits and markers (N). Hold Alt while dragging to bypass."
+          aria-pressed={snapping}
+          onClick={() => setSnapping(!snapping)}
+        >
+          <Magnet size={15} />
+        </button>
+        <button
+          title="Razor (C)"
+          aria-label="Razor tool"
+          aria-pressed={razor}
+          onClick={() => setRazor(!razor)}
+        >
           <Scissors size={15} /> Razor
         </button>
         <button
@@ -358,7 +467,15 @@ export function Timeline() {
               void replaceTracks(
                 [
                   ...project.tracks,
-                  { id: newId(), name: 'Captions', kind, muted: false, solo: false, locked: false, clips: [] },
+                  {
+                    id: newId(),
+                    name: 'Captions',
+                    kind,
+                    muted: false,
+                    solo: false,
+                    locked: false,
+                    clips: [],
+                  },
                 ],
                 project.id,
                 project.revision,
@@ -374,10 +491,11 @@ export function Timeline() {
           <option value="caption">Captions</option>
         </select>
         <button disabled={busy || !end} onClick={zoomToFit}>
+          <Maximize size={14} />
           Zoom to fit
         </button>
         <button disabled={busy} onClick={() => void addMarker(frame)}>
-          + Marker
+          <BookmarkPlus size={14} />+ Marker
         </button>
         <label>
           Zoom
@@ -398,7 +516,7 @@ export function Timeline() {
           disabled={!end || frame <= 0}
           onClick={() => seek(edges.filter((x) => x < frame).pop() ?? 0)}
         >
-          ‹
+          <SkipBack size={14} />
         </button>
         <button
           aria-label={playing ? 'Pause preview' : 'Play preview'}
@@ -415,10 +533,16 @@ export function Timeline() {
           disabled={!end || frame >= end}
           onClick={() => seek(edges.find((x) => x > frame) ?? end)}
         >
-          ›
+          <SkipForward size={14} />
+        </button>
+        <button aria-label="Previous frame" disabled={frame <= 0} onClick={() => seek(Math.round(frame) - 1)}>
+          <ChevronLeft size={15} />
+        </button>
+        <button aria-label="Next frame" disabled={frame >= end} onClick={() => seek(Math.round(frame) + 1)}>
+          <ChevronRight size={15} />
         </button>
         <output aria-label="Playhead time">
-          {(frame / fps).toFixed(2)}s / {(end / fps).toFixed(2)}s
+          {timecode(frame, fps)} / {timecode(end, fps)}
         </output>
         <label>
           Playhead frame
@@ -431,7 +555,17 @@ export function Timeline() {
             onChange={(e) => seek(Math.min(end, Number(e.target.value)))}
           />
         </label>
-        <span>Audio-master clock · {fps} fps</span>
+        <input
+          className="sequence-scrub"
+          type="range"
+          aria-label="Scrub sequence"
+          min={0}
+          max={end}
+          value={Math.round(Math.min(frame, end))}
+          disabled={!end}
+          onChange={(e) => seek(Number(e.target.value))}
+        />
+        <span>{fps} fps</span>
       </div>
       {project.markers.length > 0 && (
         <div className="marker-row" aria-label="Timeline markers">
@@ -449,18 +583,41 @@ export function Timeline() {
         </div>
       )}
       <div className="timeline-scroll" ref={scrollRef}>
-        <div className="timeline-canvas" style={{ width: width + 150, minWidth: '100%' }}>
+        <div
+          className="timeline-canvas"
+          style={
+            {
+              width: width + 150,
+              minWidth: '100%',
+              '--frame-offset': (frame * zoom) / fps + 'px',
+            } as React.CSSProperties
+          }
+        >
           <div className="timeline-ruler">
-            <div className="ruler-label">TRACKS</div>
+            <div className="ruler-label">{timecode(frame, fps)}</div>
             <div
               className="ruler"
               style={{ width, flexGrow: 1 }}
-              onClick={(event) =>
+              onPointerDown={(event) => {
+                event.currentTarget.setPointerCapture(event.pointerId);
                 seek(
-                  Math.min(end, ((event.clientX - event.currentTarget.getBoundingClientRect().left) / zoom) * fps),
-                )
-              }
+                  Math.min(
+                    end,
+                    ((event.clientX - event.currentTarget.getBoundingClientRect().left) * fps) / zoom,
+                  ),
+                );
+              }}
+              onPointerMove={(event) => {
+                if (event.currentTarget.hasPointerCapture(event.pointerId))
+                  seek(
+                    Math.min(
+                      end,
+                      ((event.clientX - event.currentTarget.getBoundingClientRect().left) * fps) / zoom,
+                    ),
+                  );
+              }}
             >
+              <i className="playhead-tip" style={{ left: (frame * zoom) / fps }} />
               {Array.from({ length: Math.ceil(width / (zoom * interval)) }, (_, i) => (
                 <span key={i} style={{ left: i * zoom * interval }}>
                   {i * interval}s
@@ -476,19 +633,26 @@ export function Timeline() {
               ))}
             </div>
           </div>
-          {project.tracks.map(row)}
+          {rows}
           {!project.tracks.length && (
             <p className="timeline-empty">
-              Start with a clip from the <a href="#/media">media library</a>.
+              <Film size={20} />{' '}
+              <span>
+                Add a clip from the <a href="#/media">media library</a> or{' '}
+                <a href="#/director">draft a sequence</a>.
+              </span>
             </p>
           )}
         </div>
       </div>
       {clip && (
         <div className="clip-inspector" key={`${clip.id}-${project.revision}`}>
-          <strong>Selected clip {clip.linkId ? '· linked A/V' : ''}</strong>
+          <strong>
+            {clip.linkId ? <Link2 size={14} /> : null}
+            {project.assets.find((a) => a.id === clip.assetId)?.name}
+          </strong>
           <label>
-            Start frame
+            Start
             <input
               aria-label="Clip start frame"
               type="number"
@@ -501,7 +665,7 @@ export function Timeline() {
             />
           </label>
           <label>
-            Trim in frame
+            In
             <input
               aria-label="Clip trim in frame"
               type="number"
@@ -514,7 +678,7 @@ export function Timeline() {
             />
           </label>
           <label>
-            Trim out frame
+            Out
             <input
               aria-label="Clip trim out frame"
               type="number"
@@ -531,13 +695,15 @@ export function Timeline() {
           {clip.linkId && (
             <>
               <label>
-                Overlap frames
+                Overlap
                 <input
                   type="number"
                   min={1}
                   max={fps * 10}
                   value={handles}
-                  onChange={(e) => setHandles(Math.max(1, Math.min(fps * 10, Math.round(Number(e.target.value)))))}
+                  onChange={(e) =>
+                    setHandles(Math.max(1, Math.min(fps * 10, Math.round(Number(e.target.value)))))
+                  }
                 />
               </label>
               <button
@@ -554,17 +720,16 @@ export function Timeline() {
               >
                 L-cut
               </button>
-              <span>J/L cuts unlink the pair and need unused source audio.</span>
             </>
           )}
           <span>
-            Source in: {clip.sourceIn} · Duration: {clip.duration} frames
+            Source {timecode(clip.sourceIn, fps)} · {clip.duration}f
           </span>
         </div>
       )}
       <p className="timeline-help">
-        Drag clips to move · Drag edges to trim · S to split · M to add a marker · Space to play · Ctrl/⌘ Z to undo
-        · 50 edits per session
+        Drag clips to move · Drag edges to trim · S to split · M to add a marker · Space to play · Ctrl/⌘ Z to
+        undo · N for snapping · C for razor · V for selection
       </p>
     </section>
   );

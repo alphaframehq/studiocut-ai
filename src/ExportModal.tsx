@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useProject } from './store';
 import { getEncoderPreference, getExportUseProxy, getStyleDna, setExportUseProxy } from './preferences';
 import { mixerGainsForProject } from './AudioMixer';
 import './finishing.css';
+import { inspectSequence, timecode } from './sequence';
 type Job = {
   version: 1;
   id: string;
@@ -32,7 +34,9 @@ const presets = [
   { id: 'reels', label: 'Reels · 9:16', aspect: 'vertical', height: 1920, fill: 'cover' },
 ] as const;
 export function ExportModal({ hidden = false }: { hidden?: boolean }) {
-  const { project, busy, faceTracks, recovery } = useProject();
+  const { project, busy, faceTracks, recovery } = useProject(
+    useShallow(({ project, busy, faceTracks, recovery }) => ({ project, busy, faceTracks, recovery })),
+  );
   const dialog = useRef<HTMLDialogElement>(null);
   const progressCursor = useRef<Job | null>(null);
   const [open, setOpen] = useState(false),
@@ -72,6 +76,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
   })();
   const faceTrackCount = Object.keys(exportFaceTracks).length;
   const [connectionError, setConnectionError] = useState('');
+  const report = useMemo(() => (open && project ? inspectSequence(project) : null), [open, project]);
   const hasClips = project?.tracks.some((t) => t.kind !== 'caption' && t.clips.length);
   function matchCanvas() {
     if (!project) return;
@@ -103,10 +108,12 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
     let last = progressCursor.current;
     const poll = async () => {
       try {
-        const batch = await invoke<{ version: number; messageType: string; reset: boolean; events: Job[] } | null>(
-          'export_progress',
-          { id: last?.id ?? null, after: last?.sequence ?? null },
-        );
+        const batch = await invoke<{
+          version: number;
+          messageType: string;
+          reset: boolean;
+          events: Job[];
+        } | null>('export_progress', { id: last?.id ?? null, after: last?.sequence ?? null });
         if (batch && (batch.version !== 1 || batch.messageType !== 'export.progress'))
           throw new Error('Unsupported export progress protocol.');
         if (!stopped && batch) {
@@ -173,14 +180,32 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
           </button>
         </header>
         <p>
-          Originals stay untouched. The finished file appears only after FFprobe validation. Existing files are
-          never overwritten.
+          Originals stay untouched. The finished file appears only after FFprobe validation. Existing files
+          are never overwritten.
         </p>
         {!isTauri() && (
           <p className="finish-warning" role="status">
-            Export requires the desktop app and installed FFmpeg / FFprobe. Browser preview cannot render local
-            media.
+            Export requires the desktop app and installed FFmpeg / FFprobe. Browser preview cannot render
+            local media.
           </p>
+        )}
+        {report && project && hasClips && (
+          <div className="export-checks">
+            <strong>
+              {timecode(report.end, project.settings.fps)} · {report.count} active media clips
+            </strong>
+            {report.limit && (
+              <p role="alert" className="error">
+                {report.limit}
+              </p>
+            )}
+            {report.issues.length > 0 && (
+              <p>{report.issues.length} picture or audio gaps. These may be intentional.</p>
+            )}
+            <a href="#/review" onClick={close}>
+              Review sequence checks →
+            </a>
+          </div>
         )}
         {!hasClips && (
           <p role="status" className="finish-warning">
@@ -190,7 +215,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!project || !isTauri() || !hasClips || pending || active(job)) return;
+            if (!project || !isTauri() || !hasClips || !!report?.limit || pending || active(job)) return;
             if (!output.toLowerCase().endsWith('.' + container)) {
               setError('Choose a file ending in .' + container);
               return;
@@ -347,8 +372,8 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
               </select>
             </label>
             <small>
-              Each hardware candidate runs a real encode probe. If unavailable, libx264 CPU fallback is disclosed
-              below.{' '}
+              Each hardware candidate runs a real encode probe. If unavailable, libx264 CPU fallback is
+              disclosed below.{' '}
               {fill === 'cover'
                 ? `Cover fills the frame edge to edge; the sides or top and bottom are cropped. ${faceTrackCount > 0 ? `The crop follows the tracked face in ${faceTrackCount} clip${faceTrackCount === 1 ? '' : 's'} with a saved face-tracked plan; other clips stay centred.` : 'Plan a face-tracked reframe in Analysis §07 to make the crop follow a face; otherwise it stays centred.'}`
                 : 'Fit keeps the whole frame; bars fill the unused space.'}
@@ -368,8 +393,8 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
             </label>
             {useProxy && (
               <p className="finish-warning" role="status">
-                Proxy export is lower resolution (540p). Clips without a ready proxy use the original media. The
-                export summary states how many clips used proxies. Original files are never modified.
+                Proxy export is lower resolution (540p). Clips without a ready proxy use the original media.
+                The export summary states how many clips used proxies. Original files are never modified.
               </p>
             )}
             <label>
@@ -390,7 +415,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
               <button
                 className="button primary"
                 type="submit"
-                disabled={!isTauri() || !hasClips || !output.trim()}
+                disabled={!isTauri() || !hasClips || !!report?.limit || !output.trim()}
               >
                 Start export
               </button>

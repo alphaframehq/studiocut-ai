@@ -95,12 +95,10 @@ code uses the `--color-*` names.
   an empty grey box.
 
 ## Layout & breakpoints
-- App shell: 72px header → 70px icon rail → centered workspace
-  (`max-width: 1550px`).
-- `≥1500px`: media column widens to 300px. `≤1000px`: rail/grid narrow.
-  `≤700px`: rail hides, heading stacks, editor grid becomes
-  `column-reverse` (preview above media bin), media list scrolls
-  horizontally, tap targets grow to 42px+.
+- The editor uses a header, tool navigation and a resizable timeline. In `workbench.css`, the wide layout shows `.media-dock`, `.preview-player` and `.tool-dock`. Editors can hide either side panel.
+- At widths below 1150px show one active dock and the monitor. At 760px and below stack the monitor, active dock and timeline.
+- `.screening` is a modal source or temporary edit monitor. Its clock is independent of the program playhead. Use the same timecode and transport controls across both.
+- Use `.panel-title` for a heading and count, `.director-jump` for section shortcuts, and `.review-sheet` for timecoded issues. Keep Live sharing status and its stop control visible throughout sharing.
 - Panels collapse: Analysis 3 → 2 → 1 column at 1050/600px; Director
   2 → 1 column at 760px; finish grid 3 → 1 at 600px.
 - Motion: `prefers-reduced-motion: reduce` disables transitions/transforms.
@@ -122,7 +120,6 @@ code uses the `--color-*` names.
 - Tailwind was removed (Nov 2026 cleanup): no utility classes were used —
   all styling is the custom token system in `src/design-tokens.css` and the
   component stylesheets. Do not reintroduce a second styling system.
-- The footer step label is still hard-coded (`STEP 03 / TIMELINE & PREVIEW`).
 
 ## How to add a component
 1. Add tokens first if a new value is needed (never a raw hex).

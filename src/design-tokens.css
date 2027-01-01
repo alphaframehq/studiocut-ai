@@ -12,6 +12,9 @@
  */
 
 :root {
+  --color-matte: #080a0b;
+  --color-guide: #ffffffa6;
+  --color-clip-label: #101819aa;
   /* --- Color: surfaces (dark studio) --- */
   --color-bg: #111516; /* app background */
   --color-bg-deep: #0e1213; /* darkest backdrop (viewer, dialogs backdrop) */

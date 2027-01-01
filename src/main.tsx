@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow';
 import { Component, StrictMode, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ArrowRight, Download, LockKeyhole, Save, Scissors, X } from 'lucide-react';
@@ -9,6 +10,7 @@ import { Projects, Studio, currentRoute } from './Studio';
 import { ExportModal } from './ExportModal';
 import { SettingsModal } from './SettingsModal';
 import './studio.css';
+import './workbench.css';
 
 /** Last-resort guard: a render crash must never take the whole app (and
  * the project on disk) down without telling the user what happened. */
@@ -25,7 +27,9 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | 
       return (
         <div className="error-boundary" role="alert">
           <h2>Something went wrong in the editor.</h2>
-          <p>Your project file on disk is untouched. Reload to try again — autosave may have a newer backup.</p>
+          <p>
+            Your project file on disk is untouched. Reload to try again — autosave may have a newer backup.
+          </p>
           <pre>{this.state.error.message}</pre>
           <button className="button primary" onClick={() => window.location.reload()}>
             Reload StudioCut
@@ -56,7 +60,7 @@ function App() {
     autosave,
     recoverProject,
     discardRecovery,
-  } = useProject();
+  } = useProject(useShallow(({ frame: _frame, ...state }) => state));
   const [route, setRoute] = useState(currentRoute);
   const [name, setName] = useState('Untitled project');
   const [format, setFormat] = useState('1920x1080');
@@ -168,8 +172,8 @@ function App() {
           <div>
             <strong>Newer backup found</strong>
             <p>
-              Saved {new Date(recovery.backupModifiedMs).toLocaleString()}. Choose which version to keep before
-              editing.
+              Saved {new Date(recovery.backupModifiedMs).toLocaleString()}. Choose which version to keep
+              before editing.
             </p>
           </div>
           <div className="recovery-actions">

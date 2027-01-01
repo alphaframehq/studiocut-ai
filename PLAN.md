@@ -1,4 +1,25 @@
-# Color, audio and export milestone
+# StudioCut AI delivery plan
+
+## Editing and Director acceptance
+
+The desktop workflow runs from rushes through an approved picture and sound edit to a validated local export. Keep creative decisions reversible. Original files must remain intact. Treat any model response as a draft for the editor.
+
+| Workflow | Implemented on the studio branch | Verification still required |
+| --- | --- | --- |
+| Ingest and edit | Source monitor, frame ranges, bins, linked cuts, scrubbing, snapping, timecode and scopes | Production codecs and long sessions on each target WebView |
+| Local assistance | Ordered assembly and serial FFmpeg scene, pause and level measurements. Sequence proposals protect overlapping media and locks. | Listen to dialogue and room tone across real cuts |
+| Model routing | Picture, sound/color and continuity passes with separate model choices, validated handoffs and interruption recovery | Credentialed Astra, Gemini and Ollama runs with approved footage |
+| Context | Opt-in direction notes, pins, decisions and sequence evidence. Gemini Live supports explicit stills and bounded playback sharing. | Confirm image interpretation, quota behavior and latency on a real Live session |
+| Review and delivery | Isolated draft playback, operation validation, gap navigation, render limits and export progress | Full native release qualification below |
+
+### Reproducible checks
+
+- Run `npm ci`, `npm run build`, `npx playwright install chromium` and `npm test`. Use `CHROMIUM_PATH` for a locally installed Chromium. Tests include real Web Audio decoding, order and range selection, independent preview clocks, stale approval, mock model handoffs and Live sharing, responsive navigation, mute/solo coverage and a 129-clip render-limit case.
+- The browser fixtures simulate desktop IPC and provider responses. For native verification use the Rust tests and hardware checklist below. A launch screenshot establishes only that the captured screen rendered.
+- Keep the 64-operation proposal limit and 128-active-clip render limit visible. For long-form qualification, assemble a representative reel under those limits, check gaps and sync across cuts, render, reopen and compare playback against that render. Larger single-render jobs need a separate renderer change and validation before release.
+- Test sharing with a non-sensitive frame. Verify the independent consent controls and stop sharing. Confirm a follow-up changes only the brief until a proposed edit is approved.
+
+## Color, audio and export milestone
 
 ## Goal and users
 Editors can finish local projects and export a validated MP4/MOV without changing originals. Working means real FFmpeg output, FFprobe validation, observable progress, cancellation and atomic publication.
@@ -18,7 +39,7 @@ Out of scope: distributed rendering, cloud jobs, HDR, signed installers and full
 
 ## Risks and assumptions
 - Installed FFmpeg must include libass, libx264 and requested filters. Hardware support is verified with an actual short encode; CPU fallback is disclosed before rendering.
-- Export resolutions are landscape 1080p/4K; other canvas aspects are letterboxed. Output FPS is independent of project FPS.
+- Export supports landscape, vertical and square with fit or cover. Output FPS is independent of project FPS.
 - New finishing controls are export-only; existing preview remains available and is explicitly labelled as not a finishing proof.
 - Speed is output-duration preserving and consumes speed × duration source frames. Edits on retimed media must respect source mapping or reject unsupported analysis operations.
 - .cube import supports bounded 3D LUTs, RGB domain 0..1 and finite values 0..1; other variants reject rather than silently reinterpret.
@@ -39,15 +60,15 @@ Acceptance: an editor can export a local timeline, observe progress, cancel it w
 
 ## Phase 2: Native release qualification
 Qualify the existing milestone on supported desktop hardware; no new functionality in this run.
-- [x] Verify native IPC/UI and OS-specific hardware encoders on Windows/macOS/Linux.
+- [ ] Verify native IPC/UI and OS-specific hardware encoders on Windows/macOS/Linux.
   - [x] Real requests for NVENC, VideoToolbox, AMF and QSV verified disclosed libx264 CPU fallback in Linux integration tests.
-  - [x] Native WebView IPC/UI, file dialogs and successful hardware encoding on supported Windows/macOS/Linux desktops.
-- [x] Compare representative grading, captions and mastering against exported reference media.
+  - [ ] Native WebView IPC/UI, file dialogs and successful hardware encoding on supported Windows/macOS/Linux desktops.
+- [ ] Compare representative grading, captions and mastering against exported reference media.
   - [x] Imported LUT, brightness, contrast, saturation and color balance: three decoded frames match independently encoded reference frames exactly.
   - [x] Four caption presets: seven frames each across caption and active-word boundaries match independent ASS reference exports (RGB PSNR above 38 dB; caption-region mean absolute error below one 8-bit code value).
   - [x] Normal-speed mastering: full duration, reference PCM comparison, ducking and music recovery pass.
   - [x] Delayed, speed-adjusted mastering: existing export tests and new signal regressions pass at 0.5x, 1x, 1.5x and 2x speeds.
-  - [x] Human review of representative editorial footage remains open.
+  - [ ] Complete human review of representative editorial footage.
 Acceptance: documented platform evidence establishes release readiness; no claim of platform verification from this Linux container.
 
 ### Qualification evidence — 2026-11-22
@@ -64,4 +85,4 @@ Acceptance: documented platform evidence establishes release readiness; no claim
 ### Remaining platform acceptance
 On each supported OS record OS/architecture, FFmpeg build, GPU/driver, selected encoder, output codec and decoded audio/video duration. Through the native WebView, import media, apply grading/captions/mastering, export with progress, close/reopen the modal, cancel another export and verify cleanup, then play the finished file. Verify native save/reopen and file dialogs locally. Run `cargo test --locked --manifest-path src-tauri/Cargo.toml --test qualification -- --nocapture` and the full build/test suite; compare representative real footage by eye/ear before sign-off.
 
-No Phase 3 is defined in this plan. Finish native platform evidence and human footage review before proposing another milestone.
+Keep release sign-off open until native platform evidence and human footage review are recorded.

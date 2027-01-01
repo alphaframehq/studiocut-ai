@@ -1,8 +1,14 @@
+import { useShallow } from 'zustand/react/shallow';
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import {
   AudioLines,
   Captions,
   Film,
+  ListChecks,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   FolderOpen,
   GalleryVerticalEnd,
   Monitor,
@@ -26,6 +32,7 @@ import { ApiConnectionsPanel } from './ApiConnectionsPanel';
 import { ScopesPanel } from './ScopesPanel';
 import { AudioMixer } from './AudioMixer';
 import { ProxyToggle } from './ProxyToggle';
+import { SequenceReview } from './SequenceReview';
 import { SetupCheck } from './SetupCheck';
 
 const tools = [
@@ -35,6 +42,7 @@ const tools = [
   ['inspector', 'Inspector', SlidersHorizontal, FinishingPanel],
   ['audio', 'Mixer', AudioLines, AudioMixer],
   ['scopes', 'Scopes', ScanLine, ScopesPanel],
+  ['review', 'Review', ListChecks, SequenceReview],
   ['proxies', 'Proxies', GalleryVerticalEnd, ProxyToggle],
   ['connections', 'APIs', Unplug, ApiConnectionsPanel],
   ['mcp', 'MCP', Workflow, McpPanel],
@@ -54,7 +62,9 @@ export function Projects({
   open: () => void;
   recent: (path: string) => void;
 }) {
-  const { project, busy, autosaving, saved } = useProject();
+  const { project, busy, autosaving, saved } = useProject(
+    useShallow(({ project, busy, autosaving, saved }) => ({ project, busy, autosaving, saved })),
+  );
   const files = native ? getRecentProjects() : [];
   const disabled = busy || autosaving;
   return (
@@ -84,7 +94,10 @@ export function Projects({
           <div className="cut-strip" />
           <div className="wave-strip">
             {Array.from({ length: 84 }, (_, i) => (
-              <i key={i} style={{ height: 16 + 80 * Math.abs(Math.sin(i * 0.47) * Math.cos(i * 0.088)) + '%' }} />
+              <i
+                key={i}
+                style={{ height: 16 + 80 * Math.abs(Math.sin(i * 0.47) * Math.cos(i * 0.088)) + '%' }}
+              />
             ))}
           </div>
         </div>
@@ -142,7 +155,7 @@ export function Projects({
       ) : (
         <p className="browser-hint">
           <Monitor size={18} />
-          Open a .studiocut file to edit a timeline. Use the desktop app for FFmpeg import, AI tools and video
+          Import short clips or open a .studiocut file. Use the desktop app for FFmpeg, AI model requests and
           export.
         </p>
       )}
@@ -151,26 +164,33 @@ export function Projects({
 }
 
 function Dock({ tool }: { tool: Tool }) {
-  // Keep work in progress (prompts, reviews and forms) when switching tools.
+  const selected = useProject((s) => s.selected);
+  const active = tool === 'media' ? (selected ? 'inspector' : 'review') : tool;
   const [seen, setSeen] = useState<Set<Tool>>(() => new Set());
   useEffect(() => {
-    setSeen((prev) => (prev.has(tool) ? prev : new Set(prev).add(tool)));
-  }, [tool]);
+    setSeen((prev) => (prev.has(active) ? prev : new Set(prev).add(active)));
+  }, [active]);
   return (
-    <div className="dock">
+    <aside className="dock tool-dock" aria-label="Editing panel">
       {tools.map(([id, , , Panel]) => {
-        if (tool !== id && (!seen.has(id) || id === 'scopes')) return null;
+        if (id === 'media' || (active !== id && (!seen.has(id) || id === 'scopes'))) return null;
         return (
-          <div key={id} hidden={tool !== id} className="dock-panel">
-            {id === 'media' && <h2>Media library</h2>}
+          <div key={id} hidden={active !== id} className="dock-panel">
+            {tool === 'media' && !selected && id === 'review' && (
+              <div className="assistant-start">
+                <Sparkles size={19} />
+                <h2>AI Director</h2>
+                <p>Arrange your takes, choose the editing team and review the cut before applying it.</p>
+                <a href="#/director">Open Director →</a>
+              </div>
+            )}
             <Panel />
-            {id === 'media' && <ProjectInfo />}
             {id === 'director' && <a href="#/connections">Manage API connections →</a>}
-            {['analysis', 'inspector', 'audio', 'proxies'].includes(id) && <a href="#/media">Back to media →</a>}
+            {tool !== 'media' && <a href="#/media">Back to media →</a>}
           </div>
         );
       })}
-    </div>
+    </aside>
   );
 }
 function ProjectInfo() {
@@ -192,23 +212,73 @@ function ProjectInfo() {
 }
 
 export function Studio({ tool }: { tool: Tool }) {
-  const [height, setHeight] = useState(42);
+  const [height, setHeight] = useState(39);
+  const [left, setLeft] = useState(true);
+  const [right, setRight] = useState(true);
+  const [wide, setWide] = useState(() => matchMedia('(min-width: 1150px)').matches);
+  useEffect(() => {
+    const query = matchMedia('(min-width: 1150px)');
+    const update = () => setWide(query.matches);
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
+  useEffect(() => {
+    if (tool === 'media') setLeft(true);
+    else setRight(true);
+  }, [tool]);
+  const showLeft = wide ? left : tool === 'media';
+  const showRight = wide ? right : tool !== 'media';
   const stage = useRef<HTMLDivElement>(null);
   const resize = (value: number) => setHeight(Math.min(64, Math.max(25, value)));
   return (
     <main className="studio">
       <nav className="tool-nav" aria-label="Editing tools">
         {tools.map(([id, label, Icon]) => (
-          <a key={id} href={'#/' + id} aria-current={tool === id ? 'page' : undefined}>
+          <a
+            key={id}
+            href={'#/' + id}
+            onClick={() => (id === 'media' ? setLeft(true) : setRight(true))}
+            aria-current={tool === id ? 'page' : undefined}
+          >
             <Icon size={18} />
             {label}
           </a>
         ))}
+        {wide && (
+          <div className="dock-switches">
+            <button
+              className="icon-button"
+              aria-label="Media panel"
+              title="Show or hide media"
+              aria-pressed={left}
+              onClick={() => setLeft(!left)}
+            >
+              {left ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
+            </button>
+            <button
+              className="icon-button"
+              aria-label="Editing panel"
+              title="Show or hide editing panel"
+              aria-pressed={right}
+              onClick={() => setRight(!right)}
+            >
+              {right ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
+            </button>
+          </div>
+        )}
       </nav>
       <div className="stage" ref={stage} style={{ '--timeline-size': height + '%' } as CSSProperties}>
-        <div className="workspace-top">
-          <Dock tool={tool} />
+        <div className="workspace-top" data-wide={wide} data-left={showLeft} data-right={showRight}>
+          <aside className="dock media-dock" hidden={!showLeft} aria-label="Media library">
+            <div className="dock-panel">
+              <MediaLibrary />
+              <ProjectInfo />
+            </div>
+          </aside>
           <Preview />
+          <div className="tool-slot" hidden={!showRight}>
+            <Dock tool={tool} />
+          </div>
         </div>
         <div
           className="panel-grip"
@@ -219,7 +289,7 @@ export function Studio({ tool }: { tool: Tool }) {
           aria-valuemin={25}
           aria-valuemax={64}
           tabIndex={0}
-          onDoubleClick={() => resize(42)}
+          onDoubleClick={() => resize(39)}
           onKeyDown={(e) => {
             if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
               e.preventDefault();

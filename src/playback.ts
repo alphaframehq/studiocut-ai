@@ -1,17 +1,27 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import type { Asset, Project } from './project';
 import { audible, timelineEnd } from './timeline';
-import { native } from './store';
+import { native, useProject } from './store';
 import { gainAt } from './effects';
 import { gainDbToLinear, mixerGainDb } from './AudioMixer';
 
 const attachments = new Map<string, { url: string; file: File }>();
+export const attachedFile = (id: string) => attachments.get(id)?.file;
+useProject.subscribe((state,previous)=>{
+  if(state.project===previous.project) return;
+  const retained = new Set(state.project?.assets.map(a=>a.id));
+  for(const [id,entry] of attachments){
+    if(state.session===previous.session && retained.has(id))continue;
+    URL.revokeObjectURL(entry.url);
+    attachments.delete(id);
+  }
+});
 export function attachMedia(asset: Asset, file: File) {
   if (file.size !== asset.sizeBytes || (file.name !== asset.name && file.name !== asset.sourcePath.split(/[\\/]/).pop())) throw new Error('Choose the original file with the same name and size.');
   const previous = attachments.get(asset.id);
   if (previous) URL.revokeObjectURL(previous.url);
   attachments.set(asset.id, { file, url: URL.createObjectURL(file) });
-  window.dispatchEvent(new Event('studiocut-media-attached'));
+  window.dispatchEvent(new CustomEvent('studiocut-media-attached',{detail:asset.id}));
 }
 export async function mediaUrl(asset: Asset): Promise<string> {
   if (native) return convertFileSrc(await invoke<string>('playback_source', { id: asset.id }));

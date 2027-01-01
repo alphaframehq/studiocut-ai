@@ -10,7 +10,7 @@ export type Clip = { id: string; assetId: string; linkId: string | null; start: 
 export type Track = { id: string; name: string; kind: 'video' | 'audio' | 'caption'; muted: boolean; solo: boolean; locked: boolean; clips: Clip[] };
 export type Edit =
   | { type: 'addTrack'; kind: Track['kind'] }
-  | { type: 'addClip'; assetId: string; start: number; trackId?: string }
+  | { type: 'addClip'; assetId: string; start: number; trackId?: string; range?: {inFrame:number; outFrame:number} }
   | { type: 'move'; clipId: string; start: number }
   | { type: 'trim'; clipId: string; edge: 'in' | 'out'; frame: number }
   | { type: 'split'; clipId: string; frame: number }
@@ -51,8 +51,12 @@ export function editTimeline(project: Project, edit: Edit): Project {
   } else if (edit.type === 'addClip') {
     const asset = next.assets.find(a => a.id === edit.assetId);
     if (!asset) throw new Error('Media not found.');
-    const duration = asset.kind === 'image' ? project.settings.fps * 5 : Math.floor(asset.duration! * project.settings.fps);
-    if (!duration) throw new Error('Media is shorter than one project frame.');
+    const total = asset.kind === 'image' ? project.settings.fps * 5 : Math.floor(asset.duration! * project.settings.fps);
+    if (!total) throw new Error('Media is shorter than one project frame.');
+    const {inFrame,outFrame}=edit.range??{inFrame:0,outFrame:total};
+    if(!Number.isSafeInteger(inFrame)||!Number.isSafeInteger(outFrame)||inFrame<0||outFrame>total||outFrame<=inFrame)
+      throw new Error('Choose a nonempty source range within the clip.');
+    const duration=outFrame-inFrame;
     const kinds: Track['kind'][] = asset.kind === 'audio' ? ['audio'] : asset.audioStream === null ? ['video'] : ['video', 'audio'];
     const linkId = kinds.length === 2 ? newId() : null;
     for (const kind of kinds) {
@@ -60,7 +64,7 @@ export function editTimeline(project: Project, edit: Edit): Project {
       if (edit.trackId && kind === kinds[0] && (!track || track.kind !== kind || track.locked)) throw new Error('Choose an unlocked matching track.');
       track ??= tracks.find(t => t.kind === kind && !t.locked && t.clips.every(c => edit.start + duration <= c.start || edit.start >= c.start + c.duration));
       track ??= addTrack(kind);
-      track.clips.push({ id: newId(), assetId: asset.id, linkId, start: edit.start, sourceIn: 0, duration });
+      track.clips.push({ id: newId(), assetId: asset.id, linkId, start: edit.start, sourceIn: inFrame, duration });
     }
   } else {
     const selected = tracks.flatMap(t => t.clips).find(c => c.id === edit.clipId);

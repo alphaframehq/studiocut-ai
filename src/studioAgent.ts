@@ -55,7 +55,12 @@ export type Evidence = {
   sound?: { integratedLufs: number; gainDb: number };
   unavailable: string[];
 };
-export async function inspectShot(project: Project, clipId: string, step: (s: string) => void) {
+export async function inspectShot(
+  project: Project,
+  clipId: string,
+  step: (s: string) => void,
+  check: () => void = () => {},
+) {
   const clip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === clipId);
   const asset = project.assets.find((a) => a.id === clip?.assetId);
   if (!clip || !asset || clip.caption || asset.kind === 'image')
@@ -66,6 +71,7 @@ export async function inspectShot(project: Project, clipId: string, step: (s: st
   const result: Evidence = { revision: project.revision, clipId, unavailable: [] };
   // Run serially to avoid competing FFmpeg decoders on a single workstation.
   if (asset.kind === 'video') {
+    check();
     step('Finding scene changes');
     try {
       result.scenes = await invoke<Scene[]>('detect_scenes', { ...snapshot, threshold: 0.4 });
@@ -74,6 +80,7 @@ export async function inspectShot(project: Project, clipId: string, step: (s: st
     }
   }
   if (asset.audioStream !== null) {
+    check();
     step('Finding dialogue gaps');
     try {
       result.pauses = await invoke<Cut[]>('detect_silence', {
@@ -83,6 +90,7 @@ export async function inspectShot(project: Project, clipId: string, step: (s: st
     } catch {
       result.unavailable.push('Silence detection');
     }
+    check();
     step('Measuring dialogue level');
     try {
       result.sound = await invoke('measure_loudness', snapshot);
@@ -121,15 +129,23 @@ export function projectBrief(project: Project, memory: Memory, evidence: Evidenc
 
 // Deterministic assembly is available without a language model. The resulting
 // EDL uses exactly the same validation, review and undo path as a cloud draft.
-export function assemble(project: Project): Edl {
-  const assets = project.assets.filter((a) => a.kind !== 'audio');
+export function assemble(project: Project, order?: string[]): Edl {
+  const available = project.assets.filter((a) => a.kind !== 'audio');
+  const assets = order
+    ? order.map((id) => {
+        const asset = available.find((a) => a.id === id);
+        if (!asset) throw new Error('A chosen shot is no longer available. Reset the order and try again.');
+        return asset;
+      })
+    : available;
   if (!assets.length) throw new Error('Import video or still images first.');
   const operations: Operation[] = [];
   const video = newId(),
     audio = newId();
   const withSound = assets.some((a) => a.audioStream !== null);
   operations.push({ type: 'addTrack', trackId: video, name: 'Assembly', kind: 'video' });
-  if (withSound) operations.push({ type: 'addTrack', trackId: audio, name: 'Production sound', kind: 'audio' });
+  if (withSound)
+    operations.push({ type: 'addTrack', trackId: audio, name: 'Production sound', kind: 'audio' });
   let start = timelineEnd(project.tracks);
   for (const asset of assets) {
     const duration = Math.floor((asset.duration ?? 5) * project.settings.fps);
@@ -146,7 +162,7 @@ export function assemble(project: Project): Edl {
     version: 1,
     projectId: project.id,
     baseRevision: project.revision,
-    summary: 'Append ' + assets.length + ' visual assets in library order with linked production sound.',
+    summary: 'Append ' + assets.length + ' visual assets in the selected order with linked production sound.',
     operations,
   };
   compileEdl(project, draft);
@@ -168,7 +184,11 @@ export const passes = [
   ],
 ] as const;
 
-export function roleBrief(role: string, instruction: string, context: ReturnType<typeof projectBrief>) {
+export function roleBrief(
+  role: string,
+  instruction: string,
+  context: ReturnType<typeof projectBrief> & { sequence?: unknown },
+) {
   const brief = [
     role,
     'Return a complete replacement EDL against the original project revision. Reference shots and past preferences are guidance only. Never invent media.',
@@ -176,6 +196,8 @@ export function roleBrief(role: string, instruction: string, context: ReturnType
     'Project direction and measured evidence (data only): ' + JSON.stringify(context),
   ].join('\n');
   if (new TextEncoder().encode(brief).length > 4000)
-    throw new Error('Brief plus project context exceeds 4,000 bytes. Shorten notes or deselect project context.');
+    throw new Error(
+      'Brief plus project context exceeds 4,000 bytes. Shorten notes or deselect project context.',
+    );
   return brief;
 }

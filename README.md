@@ -16,15 +16,16 @@ Review the consent controls before using a cloud service.
 ## Studio workflow
 
 1. Choose a project canvas or open a local `.studiocut` file. Save once on desktop to enable autosave. Returning to Projects keeps your editing session open.
-2. Import footage. Append clips in order or place a clip at the playhead. Use the timeline to trim and split. J and L cuts unlink the audio pair and require spare source audio and free timeline space.
-3. In **AI Director**, draft a local assembly or select an original-speed shot and use **Analyse shot**. The latter uses local scene, pause and loudness measurements. Review pause cuts carefully because ripple edits affect every track.
-4. Pin up to six timeline clips and enter continuity notes under **Project memory**. Pinning stores clip identifiers locally. To share a middle frame from each pinned shot, enable vision and select **Only pinned shots**. Missing references are skipped. This device keeps up to eight project decision records and derives preferences from repeated votes. Project context is opt-in. Clear it in the same panel. Existing global style feedback and conversation history are separate.
-5. Choose a model and save its credential. OpenAI's `gpt-6.3-astra` uses the Responses API. Gemini Live takes typed questions, returns a transcript and optional spoken playback, and can transfer a response to an editable brief. It uses a separate, single-use session token and sends no footage or microphone audio. Provider availability and billing depend on your account.
-6. Generate one proposal or run three passes with the same model for picture, sound and color, then continuity. Each pass revises a complete EDL against the original revision. Review any successful pass, including after an interruption. Stopping takes effect after the current request. New edits invalidate old proposals. Inspect the operation list and approve the changes you want. Use undo to restore the previous timeline.
-7. Open Export, verify the canvas and frame rate, and browse to a new output file. For vertical Full HD choose 1080 × 1920. Check the finished render for grading, audio processing and sync.
+2. Import footage. Select a thumbnail to open the source monitor. Use **I** and **O** to mark the first and last included frames, then append the range or place it at the playhead. The two buttons next to each asset add the full clip. Drag its thumbnail onto a matching track.
+3. On the timeline, drag the ruler to scrub, press **V** for selection, **C** for razor, **S** to split, **M** for a marker, or **N** to toggle snapping. Hold Alt during a drag to temporarily bypass snapping. Double-click a clip to inspect it. J and L cuts unlink audio and require spare source media and free track space.
+4. In **AI Director → Cut**, choose a bin or pick takes in story order. **Draft assembly** builds a local proposal. On desktop, **Scan sequence** measures enabled original-speed takes serially using FFmpeg. It scans linked sound once. The sequence pause proposal excludes overlapping media and captions, locked downstream edits and whole takes. A single-shot pause proposal can still affect every track. Check ripple edits carefully.
+5. Use **Project memory** for continuity notes and up to six pinned clips. The last eight local decisions influence preferences after repeated votes. Project context is opt-in and includes sequence coverage and compact measurements. Global feedback and chat history are separate. For proposal images, enable vision and select **Only pinned shots**. Missing shots are skipped.
+6. In **Model**, save credentials for each provider and model you intend to use. The main model handles the picture edit. Enable **Three passes** to assign sound/color and continuity to the main model or separate OpenAI, Gemini or local Ollama models. Assignments are session-only. Each pass receives a validated complete edit list from its predecessor. Only the first pass can receive proposal images. Stopping takes effect after the current request. Review earlier drafts if a later request fails.
+7. **Live** can discuss the cut with Gemini while another provider handles edits. It uses a separate session token and the saved Gemini credential. Type a question, optionally preview and approve an ungraded source frame, then start the session. During a connected session **Share playback frames** sends up to twelve ungraded stills from the top enabled video track during playback over at most one minute. Stop sharing, leave Director or close Live to end sharing. No microphone or source audio is shared. Convert the reply to an editable brief and approve model requests separately.
+8. In **Review** inside Director, check the duration, gaps and operation dependencies. **Preview selected edits** plays a temporary cut with an independent clock. It never saves or applies the draft. Approve a valid selection to create one undo checkpoint. Any subsequent project edit invalidates a pending proposal.
+9. The main **Review** tool checks track coverage, including mute and solo. Click a gap or marker to seek to its first frame. **Export** runs the same checks and enforces the renderer limit of 128 active media clips. Choose the output path, dimensions and frame rate, then verify the finished render by eye and ear.
 
-The browser preview supports project files and timeline edits. Use the desktop
-app for media import, model requests, FFmpeg analysis and rendering.
+Browser preview supports project files, editing, draft screening and short local videos, audio and images (64 MB and 3 minutes per file). Browser imports use session-only object URLs. Reattach originals after reopening or relink each browser import on desktop so FFprobe can read authoritative stream metadata. For production use desktop import from the start. Desktop is required for FFmpeg analysis, full media indexing, model calls and export.
 
 ## Features
 
@@ -311,12 +312,12 @@ STYLE_GUIDE.md     UI style guide
 - Native Windows smoke tests check launch. Real footage review, macOS qualification, hardware encoding and live provider sessions require separate checks.
 - Preview approximates color, speed and audio. FFmpeg applies the full export graph. The preview uses Web Audio playback rate, so pitch can differ from the exported audio.
 
-- One export job at a time; max 128 clips per render.
+- One export job at a time; max 128 enabled video and audio clips per render.
 - Autosave starts after a desktop project has a saved path. Browser edits require manual downloads.
 
 - Video scopes are approximations of the full-resolution frame (see
   [Features](#features)).
-- Model passes share one provider and are limited to the supported edit operations. Project memory adapts prompts without training model weights.
+- Model passes run sequentially and are limited to the supported edit operations. Project memory adapts prompts without training model weights.
 
 - Release builds need a vendor-signed license to run Director/export;
   see the Release section for the issuing tool.
