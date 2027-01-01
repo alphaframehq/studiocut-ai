@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow';
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { AudioLines, Film, Plus } from 'lucide-react';
@@ -6,13 +7,14 @@ import type { Asset, Project } from './project';
 import { validateProject } from './project';
 import { timelineEnd } from './timeline';
 import { attachMedia } from './playback';
+import { importBrowserFiles } from './footage';
 import { SourceMonitor } from './SourceMonitor';
 import { useCachedMediaPreview } from './mediaPreviewCache';
 import { studioHref } from './routes';
 import { Box } from 'lucide-react';
 
 function MediaCard({ asset, missing, bins }: { asset: Asset; missing: boolean; bins: string[] }) {
-  const { busy, renameAsset, removeAsset, relinkAsset } = useProject();
+  const { busy, renameAsset, removeAsset, relinkAsset } = useProject(useShallow(({ frame: _frame, ...rest }) => rest));
   const scene=asset.kind==='scene3d';
   const projectId=useProject(s=>s.project?.id);
   const preview=useCachedMediaPreview(asset,!missing&&!scene);
@@ -65,7 +67,7 @@ function MediaCard({ asset, missing, bins }: { asset: Asset; missing: boolean; b
 }
 
 export function MediaLibrary() {
-  const { project, busy, importMedia } = useProject();
+  const { project, busy, importMedia } = useProject(useShallow(({ frame: _frame, ...rest }) => rest));
   const [paths, setPaths] = useState('');
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState<'all' | 'video' | 'audio' | 'image' | 'scene3d'>('all');
@@ -82,9 +84,10 @@ export function MediaLibrary() {
   const visible = project.assets.filter(a => (kind === 'all' || a.kind === kind) && (binFilter === 'all' || (a.bin ?? '') === binFilter) && a.name.toLowerCase().includes(query.trim().toLowerCase()));
   return <div className="media-library">
     <a className="button secondary" href={studioHref(project.id,'finish','scene3d')}>Create a 3D scene</a>
-    <button className="button primary" disabled={busy || !native} onClick={() => void importMedia()}><Plus size={15} />Import media</button>
-    {native ? <details><summary>Import by local path</summary><form onSubmit={e => { e.preventDefault(); void importMedia(paths.split('\n').map(p => p.trim()).filter(Boolean)); }}><label htmlFor="media-paths">Absolute file paths, one per line</label><textarea id="media-paths" value={paths} onChange={e => setPaths(e.target.value)} rows={3} required /><button className="button secondary" disabled={busy || !paths.trim()}>Import paths</button></form></details> : <p className="import-note">Media import requires the desktop app with FFmpeg and FFprobe installed. Browser preview can play media reattached to an opened project.</p>}
-    <p className="import-note">{busy ? 'Processing… Long audio can take several minutes.' : 'Video, audio and images · up to 6 hours per file. Originals stay untouched.'}</p>
+    {native ? <button className="button primary" disabled={busy} onClick={() => void importMedia()}><Plus size={15} />Import media</button> :
+      <label className="browser-import">Import local files<input type="file" aria-label="Import local files" disabled={busy} multiple accept="video/*,audio/*,image/jpeg,image/png,image/webp" onChange={e=>{void importBrowserFiles([...Array.from(e.currentTarget.files??[])]);e.currentTarget.value='';}}/></label>}
+    {native ? <details><summary>Import by local path</summary><form onSubmit={e => { e.preventDefault(); void importMedia(paths.split('\n').map(p => p.trim()).filter(Boolean)); }}><label htmlFor="media-paths">Absolute file paths, one per line</label><textarea id="media-paths" value={paths} onChange={e => setPaths(e.target.value)} rows={3} required /><button className="button secondary" disabled={busy || !paths.trim()}>Import paths</button></form></details> : <p className="import-note">Local preview up to 64 MB and 3 minutes per file. Reattach after reopening. Desktop relink verifies stream metadata.</p>}
+    <p className="import-note">{busy ? 'Processing… Long audio can take several minutes.' : native ? 'Video, audio and images · up to 6 hours per file. Originals stay untouched.' : ''}</p>
     {project.assets.length > 0 && <p className="import-note">Place uses a free compatible track. Insert &amp; ripple shifts downstream clips at a clear boundary; timeline markers stay at their existing frames.</p>}
     {project.assets.length > 0 && <div className="media-filter" role="search"><input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="Search media by name…" aria-label="Search media by name" /><select value={kind} onChange={e => setKind(e.target.value as typeof kind)} aria-label="Filter media by kind"><option value="all">All kinds</option><option value="video">Video</option><option value="audio">Audio</option><option value="image">Images</option><option value="scene3d">3D scenes</option></select><span aria-live="polite">{visible.length} of {project.assets.length}</span></div>}
     {project.assets.length > 0 && <div className="media-filter" role="group" aria-label="Filter media by bin"><button className={`toggle-button${binFilter === 'all' ? ' on' : ''}`} aria-pressed={binFilter === 'all'} onClick={() => setBinFilter('all')}>All bins</button><button className={`toggle-button${binFilter === '' ? ' on' : ''}`} aria-pressed={binFilter === ''} onClick={() => setBinFilter('')}>Unsorted</button>{bins.map(b => <button key={b} className={`toggle-button${binFilter === b ? ' on' : ''}`} aria-pressed={binFilter === b} onClick={() => setBinFilter(b)}>{b}</button>)}</div>}

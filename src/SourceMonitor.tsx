@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { Asset } from './project';
 import { mediaUrl } from './playback';
-import { sourceFrameLimit } from './timeline';
+import { timecode } from './sequence';
+import { sourceFrameLimit, timelineEnd } from './timeline';
 import { useProject } from './store';
 
 /** Local source viewing and marks; only a successful typed timeline command mutates the project. */
@@ -77,14 +78,14 @@ export function SourceMonitor({ asset, close }: { asset: Asset; close: () => voi
       event.preventDefault(); togglePlay();
     }
   }
-  async function apply(mode: 'place' | 'insert') {
+  async function apply(mode: 'place' | 'insert' | 'append') {
     if (!trackValid || busy || submitting) return;
     const state = useProject.getState();
     if (state.project?.id !== opened.current.id || state.project.revision !== opened.current.revision) {
       setError('The project changed since opening this source. Close and reopen it to mark this edit against the current timeline.'); return;
     }
     setError(''); setSubmitting(true); media.current?.pause();
-    await state.edit({type:'addClip',assetId:asset.id,start:Math.round(state.frame),mode,sourceIn:markIn,duration:markOut-markIn});
+    await state.edit({type:'addClip',assetId:asset.id,start:mode==='append'?timelineEnd(state.project.tracks):Math.round(state.frame),mode:mode==='append'?'place':mode,sourceIn:markIn,duration:markOut-markIn});
     const result = useProject.getState();
     setSubmitting(false);
     if (result.project?.id === opened.current.id && result.project.revision !== opened.current.revision && !result.error) close();
@@ -117,6 +118,7 @@ export function SourceMonitor({ asset, close }: { asset: Asset; close: () => voi
       <button className="button secondary" onClick={() => seek(at+1)} disabled={at>=limit}>Next frame</button>
       <label>Source playhead frame<input type="number" min={0} max={limit} step={1} value={at} onChange={e => { if(e.currentTarget.value !== '') seek(Number(e.currentTarget.value)); }}/></label>
     </div><input aria-label="Source scrubber" type="range" min={0} max={limit} step={1} value={at} onChange={e=>seek(Number(e.target.value))}/></>}
+    <code>Source {timecode(at,fps)}</code>
     <div className="source-range">
       <label>Source In frame<input type="number" min={0} max={Math.max(0,limit-1)} step={1} disabled={still} value={Number.isNaN(markIn)?'':markIn} onChange={e=>setIn(e.currentTarget.valueAsNumber)}/></label>
       {!still && <button className="button secondary" onClick={()=>mark('in')}>Mark In (I)</button>}
@@ -127,6 +129,6 @@ export function SourceMonitor({ asset, close }: { asset: Asset; close: () => voi
     <p>{trackValid ? `${markOut-markIn} project-rate frames · ${((markOut-markIn)/fps).toFixed(3)} s · ${fps} fps` : 'Choose a valid In and exclusive Out within the source.'}</p>
     <p className="source-warning">Place uses a free compatible track. Insert shifts downstream clips at a clear boundary; timeline markers stay fixed. Video and its source audio remain linked.</p>
     {error && <p role="alert" className="error">{error}</p>}
-    <footer><button className="button secondary" disabled={!trackValid||busy||submitting} onClick={()=>void apply('place')}>Place marked range</button><button className="button primary" disabled={!trackValid||busy||submitting} onClick={()=>void apply('insert')}>Insert marked range</button></footer>
+    <footer><button className="button secondary" disabled={!trackValid||busy||submitting} onClick={()=>void apply('append')}>Append range</button><button className="button secondary" disabled={!trackValid||busy||submitting} onClick={()=>void apply('place')}>Place marked range</button><button className="button primary" disabled={!trackValid||busy||submitting} onClick={()=>void apply('insert')}>Insert marked range</button></footer>
   </dialog>;
 }

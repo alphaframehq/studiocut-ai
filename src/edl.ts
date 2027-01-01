@@ -33,6 +33,7 @@ const fields: Record<Operation['type'], string[]> = {
   jCut: ['clipId', 'frames'], lCut: ['clipId', 'frames'], zoom: ['clipId', 'keys'], lut: ['clipId', 'preset'], duck: ['clipId', 'keys'], captionStyle: ['clipId', 'caption'],
   grade: ['clipId', 'brightness', 'contrast', 'saturation', 'balance'], transform: ['clipId', 'keys'], retime: ['clipId', 'speed'], mask: ['clipId','mask'], clearMask: ['clipId'], audioFinish: ['clipId', 'denoise', 'level', 'role', 'autoDuck', 'gain'],
 };
+export const operationTypes = Object.keys(fields);
 const uuid = (s: unknown): s is string => typeof s === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
 const uint = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && n <= 4294967295;
 function object(value: unknown, required: string[], optional: string[] = []): asserts value is Record<string, unknown> {

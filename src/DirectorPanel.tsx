@@ -1,4 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { DirectionFile } from './DirectionFile';
+import { scenesFromMarkers } from './sequence';
+import { Screening } from './Preview';
+import { scanTargets, scanSequence, previewDecision, isolatedPauses, pauseDraft, sequenceContext, timecode } from './sequence';
+import { useMemo, useEffect, useRef, useState } from 'react';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { native, useProject } from './store';
 import type { Scene } from './analysis';
@@ -119,7 +124,7 @@ function mapPlanPace(paceText: string): 'preserve' | 'tight' | 'documentary' | '
 }
 
 export function DirectorPanel() {
-  const { project, busy, applyEdl, selected } = useProject();
+  const { project, busy, applyEdl, selected } = useProject(useShallow(({ frame: _frame, ...rest }) => rest));
   const [memory, setMemory] = useState(() => readMemory(project?.id ?? ''));
   const [persisted, setPersisted] = useState(true);
   const [includeContext, setIncludeContext] = useState(false);
@@ -128,6 +133,7 @@ export function DirectorPanel() {
   const scopeKey = JSON.stringify(scope);
   function chooseScope(next: ContextScope) {
     setScope(next);
+    setOrder([]);
     setScopeRevision(project?.revision ?? 0);
     setContext(null);
     setConsent(false);
@@ -148,6 +154,13 @@ export function DirectorPanel() {
   const [routeWarning, setRouteWarning] = useState('');
   const [checkpoint, setCheckpoint] = useState<CrewCheckpoint | null>(() => project ? readCheckpoint(project) : null);
   const [sharePreferences, setSharePreferences] = useState(true);
+  const [reports,setReports]=useState<Evidence[]>([]);
+  const [scanning,setScanning]=useState(false);
+  const [screening,setScreening]=useState(false);
+  const [order,setOrder]=useState<string[]>([]);
+  const namedScenes=useMemo(()=>project?scenesFromMarkers(project):[],[project]);
+  const targets=useMemo(()=>project?scanTargets(project):[],[project]);
+  const pauses=useMemo(()=>project?isolatedPauses(project,reports):[],[project,reports]);
   const [evidence, setEvidence] = useState<Evidence | null>(null);
   const [phase, setPhase] = useState('');
   const [log, setLog] = useState<string[]>([]);
@@ -469,6 +482,7 @@ export function DirectorPanel() {
     routes,
     sharePreferences,
     memory,
+    reports,
     evidence,
     visionWillSend,
     project?.revision,
@@ -476,6 +490,9 @@ export function DirectorPanel() {
     pinsOnly,
   ]);
   useEffect(() => {
+    setReports([]);
+    setScreening(false);
+    setOrder(prev=>prev.filter(id=>project?.assets.some(a=>a.id===id)));
     setEvidence(null);
     setVisionScenes(null);
     setContext(null);
@@ -513,6 +530,9 @@ export function DirectorPanel() {
     };
   },[preflightKey,readinessEpoch,project?.id,native]);
 
+  const impact=useMemo(()=>project && proposal && proposal.edl.baseRevision===project.revision ?
+    previewDecision(project,{...proposal.edl,operations:proposal.edl.operations.filter((_,i)=>checked[i]!==false)}) : null,
+    [project,proposal,checked]);
   if (!project) return null;
   let scoped: typeof project | null = null;
   let catalog: ReturnType<typeof outboundCatalog> | null = null;
@@ -523,7 +543,11 @@ export function DirectorPanel() {
     scoped = scopedProject(project, scope);
     catalog = outboundCatalog(project, scope);
   } catch (err) { scopeError = String(err); }
-  const contextData = scoped ? projectBrief(scoped, memory, evidence) :
+  const liveModel=config.provider==='gemini'?config.model:getDirectorModel('gemini')||'gemini-3.5-flash-lite';
+  const measured=reports.length && reports[0].revision===project.revision && scope.kind==='project'
+    ? sequenceContext(project,reports) : undefined;
+  const sceneName=scope.kind==='scene'?namedScenes.find(s=>s.startFrame===scope.startFrame&&s.endFrame===scope.endFrame)?.name:undefined;
+  const contextData = scoped ? {...projectBrief(scoped, memory, evidence),sequence:measured,sceneName} :
     { notes: '', references: [], preferences: [], scan: undefined };
   const briefText = mode === 'wizard' ? `${goal}\nStyle: ${style}.\n${instruction}` : instruction;
   const priorForPreview = scope.kind === 'project' && proposalScopeKey === scopeKey
@@ -552,39 +576,49 @@ export function DirectorPanel() {
   const localDraft = () =>
     task(async () => {
       if (scopeError) throw new Error(scopeError);
-      const edl = assemble(project, scope);
+      const edl = assemble(project, scope, order);
       setDrafts([]);
       setLog([]);
       setContinuing(null);
       showReview({ edl });
       setStatus('Local assembly ready for review. No model request was made.');
     });
-  const tighten = () =>
+  const shotPauses = evidence ? isolatedPauses(project,[evidence]) : [];
+  const tighten = (all=false) =>
     task(async () => {
-      if (scope.kind !== 'project') throw new Error('Pause removal ripples all tracks. Choose whole project explicitly to review this action.');
-      if (!evidence?.pauses?.length || evidence.revision !== project.revision)
-        throw new Error('Analyse this revision first.');
-      // Work backwards so each earlier cut retains its original coordinates.
-      const operations: Operation[] = evidence.pauses
-        .slice(0, 64)
-        .sort((a, b) => b.start - a.start)
-        .map(({ start, end }) => ({ type: 'ripple', start, end }));
-      const edl: Edl = {
-        version: 1,
-        projectId: project.id,
-        baseRevision: project.revision,
-        summary:
-          'Ripple-delete ' +
-          operations.length +
-          ' measured pauses across all tracks. Review each range before applying.',
-        operations,
-      };
-      compileEdl(project, edl);
+      if (scope.kind !== 'project') throw new Error('Pause removal ripples all tracks. Choose whole project to review this action.');
+      const edl = pauseDraft(project,all?pauses:shotPauses);
       setDrafts([]);
       setLog([]);
       setContinuing(null);
       showReview({ edl });
     });
+
+  const scanAll = () => task(async()=>{
+    if(scope.kind!=='project'||!targets.length)return;
+    const id='scan:'+crypto.randomUUID();
+    const cancel=()=>{stop.current=true;setPhase('Stopping after current measurement');};
+    const publish=(status:JobStatus,detail:string)=>publishJob({id,label:'Sequence analysis',projectId:project.id,status,detail,cancel});
+    const check=()=>{
+      if(stop.current)throw new Error('Sequence scan stopped. No partial results used.');
+      if(useProject.getState().project!==project) throw new Error('Timeline changed. Analyse this revision again.');
+    };
+    setScanning(true);
+    setReports([]);
+    publish('running','Starting local measurements');
+    try {
+      const results=await scanSequence(project,targets,check,step=>{setPhase(step);publish('running',step);});
+      check();
+      setReports(results);
+      const missing=results.reduce((n,r)=>n+r.unavailable.length,0);
+      const detail=results.length+' shots checked locally · '+missing+' unavailable measurements';
+      publish('succeeded',detail);
+      setStatus(detail);
+    }catch(e){
+      publish(stop.current?'cancelled':'failed',String(e));
+      throw e;
+    }finally{setScanning(false);}
+  });
   const scan = () =>
     task(async () => {
       if (!selected) return;
@@ -1045,7 +1079,17 @@ export function DirectorPanel() {
         <div className="director-setup">
           <div className="direction">
             <strong>Assistant editor · local</strong>
-            <p>Assemble all visual media in library order, or analyse a selected shot with FFmpeg.</p>
+            <p>Draft a cut from the current scope or measure your footage locally.</p>
+            {scoped && (scope.kind==='bin'||scope.kind==='project') && <details className="shot-order">
+              <summary>Shot order · {order.length?'Custom':'Library order'}</summary>
+              <p>Select in story order. Leave empty for all visual sources in this scope.</p>
+              {scoped.assets.filter(a=>a.kind!=='audio').map(a=><label key={a.id}>
+                <input type="checkbox" disabled={working} checked={order.includes(a.id)}
+                  onChange={e=>setOrder(e.target.checked?[...order,a.id]:order.filter(id=>id!==a.id))}/>
+                {order.includes(a.id)&&<b aria-hidden="true">{order.indexOf(a.id)+1}</b>}{a.name}
+              </label>)}
+              <button className="button secondary" onClick={()=>setOrder([])}>Reset order</button>
+            </details>}
             <div className="director-actions">
               <button
                 className="button secondary"
@@ -1065,9 +1109,20 @@ export function DirectorPanel() {
               )}
             </div>
             {!project.assets.length && <a href="#/media">Import footage first →</a>}
-            {!!evidence?.pauses?.length && (
+            {native && scope.kind==='project' && <div className="scan-report-controls">
+              {scanning?<button className="button secondary" onClick={()=>{stop.current=true;setPhase('Stopping after current measurement');}}>Stop scan</button>:
+                <button className="button secondary" disabled={working||busy||!targets.length} onClick={()=>void scanAll()}>Scan sequence ({targets.length})</button>}
+              {measured && <div className="scan-report">
+                <p>{reports.length} {reports.length===1?'shot':'shots'} scanned · {pauses.length} isolated pauses</p>
+                {pauses.length>0 && <button className="button secondary" disabled={working||busy} onClick={()=>void tighten(true)}>Review sequence cuts ({Math.min(64,pauses.length)})</button>}
+                <details><summary>Measurements by shot</summary>
+                  {reports.map(r=><p key={r.clipId}>{timecode(targets.find(t=>t.id===r.clipId)?.start??0,project.settings.fps)} · {r.scenes?.length??'—'} scenes · {r.pauses?.length??'—'} pauses · {r.sound?.integratedLufs??'—'} LUFS {r.unavailable.length?'· Unavailable — '+r.unavailable.join(', '):''}</p>)}
+                </details>
+              </div>}
+            </div>}
+            {scope.kind==='project' && !!shotPauses.length && (
               <button className="button secondary" disabled={working || busy} onClick={() => void tighten()}>
-                Review pause cuts ({Math.min(64, evidence.pauses.length)})
+                Review pause cuts ({Math.min(64, shotPauses.length)})
               </button>
             )}
             {evidence && (
@@ -1079,6 +1134,15 @@ export function DirectorPanel() {
             )}
             <fieldset className="director-notice">
               <legend>Editing scope</legend>
+              {namedScenes.length>0&&<label>Named scene
+                <select value={scope.kind==='scene'&&sceneName?scope.startFrame:''} disabled={working} onChange={e=>{
+                  const scene=namedScenes.find(s=>String(s.startFrame)===e.target.value);
+                  chooseScope(scene?{kind:'scene',startFrame:scene.startFrame,endFrame:scene.endFrame}:wholeProject);
+                }}>
+                  <option value="">Whole project or custom scope</option>
+                  {namedScenes.map(scene=><option key={scene.startFrame} value={scene.startFrame}>{scene.name} · {timecode(scene.startFrame,project.settings.fps)}</option>)}
+                </select>
+              </label>}
               <label>Context and assembly scope
                 <select value={scope.kind} disabled={working} onChange={e => {
                   const kind = e.target.value;
@@ -1173,6 +1237,8 @@ export function DirectorPanel() {
               >
                 Clear project memory
               </button>
+              <DirectionFile key={project.revision} project={project} memory={memory} guidance={guidance} working={working}
+                restore={d=>{remember(d.memory);changeGuidance(d.guidance);setIncludeContext(false);setIncludeGuidance(false);setConsent(false);setPinsOnly(false);setVisionEnabled(false);}}/>
             </details>
             {!persisted && <p role="alert">Storage unavailable. Changes are session only.</p>}
             <label className="consent">
@@ -1620,10 +1686,10 @@ export function DirectorPanel() {
               Continue to edit brief
             </button>
           </details>
-          {native && config.provider === 'gemini' && config.model && (
+          {native && liveModel && scope.kind==='project' && (
             <LiveBrief
-              key={config.model + project.revision + includeContext}
-              config={config}
+              key={JSON.stringify([liveModel, project.revision, includeContext && contextData])}
+              config={{provider:'gemini',model:liveModel,endpoint:'',maxTokens:4096}}
               context={includeContext ? JSON.stringify(contextData) : 'No extra context'}
               useBrief={(text) => {
                 setInstruction(text);
@@ -2024,6 +2090,15 @@ export function DirectorPanel() {
                   </span>
                 </p>
               )}
+              {impact && <div className="draft-impact">
+                {impact.error && <p role="alert" className="error">{impact.error}</p>}
+                {impact.draft && <>
+                  <p>Selected edit · {timecode(impact.result.end,project.settings.fps)} · {impact.result.count} active clips · {impact.result.issues.length} coverage gaps</p>
+                  {impact.result.limit && <p role="alert">{impact.result.limit}</p>}
+                  <button className="button secondary" disabled={working||busy||!impact.result.end} onClick={()=>setScreening(true)}>Preview selected edits</button>
+                  {screening && <Screening project={impact.draft} close={()=>setScreening(false)}/>}
+                </>}
+              </div>}
               {isStaged ? (
                 <>
                   <h5>Stage 1 — Rough cut</h5>
@@ -2078,7 +2153,7 @@ export function DirectorPanel() {
                     <button
                       className="button primary"
                       disabled={
-                        !!stale || busy || working || !proposal.edl.operations.length || !checked.some((c) => c)
+                        !!stale || !impact?.draft || busy || working || !proposal.edl.operations.length || !checked.some((c) => c)
                       }
                       onClick={() => void applyOps(allIndices, 'all')}
                     >

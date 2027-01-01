@@ -90,7 +90,7 @@ impl ExportSettings {
             return Err("ProRes 422 master requires a MOV container and original media (proxy export disabled).".into());
         }
         if !["mp4", "mov"].contains(&self.container.as_str())
-            || !([1080, 2160].contains(&self.height)
+            || !([360, 1080, 2160].contains(&self.height)
                 || (self.aspect == "vertical" && self.height == 1920))
             || ![24, 25, 30, 50, 60].contains(&self.fps)
             || ![

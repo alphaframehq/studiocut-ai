@@ -14,6 +14,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, expect } from '@playwright/test';
+import { qualifyLongForm } from './native-webview-long.mjs';
 import { QA_PORT as port } from './native-webview-config.mjs';
 
 assert.equal(process.platform, 'win32', 'Run on Windows WebView2');
@@ -128,6 +129,23 @@ try {
   await expect(page.locator('.studio')).toBeVisible({ timeout: 30000 });
   await page.getByRole('button', { name: 'Append to timeline', exact: true }).click();
   await expect(page.locator('.timeline-clip')).toHaveCount(2, { timeout: 30000 });
+  await page.getByRole('link', { name: 'AI Director', exact: true }).click();
+  await page.getByRole('button', { name: 'Scan sequence (1)', exact: true }).click();
+  await expect(page.locator('.scan-report')).toContainText('1 shot scanned', {timeout: 30000});
+  await expect(page.locator('.scan-report')).not.toContainText('Unavailable');
+  await page.getByRole('button', {name:'Draft assembly',exact:true}).click();
+  await page.getByRole('button', {name:'Preview selected edits',exact:true}).click();
+  const screening = page.getByRole('dialog',{name:'Draft screening'});
+  await expect(screening).toBeVisible();
+  await screening.getByLabel('Screening frame').fill('75');
+  await expect(screening.locator('code').first()).toHaveText('00:00:02:15');
+  await expect(screening.locator('video')).toHaveCount(1);
+  await expect.poll(() => screening.locator('video').evaluate(v=>v.readyState),{timeout:15000}).toBeGreaterThanOrEqual(2);
+  await page.screenshot({path:path.join(outputArtifacts,'native-draft.png')});
+  await screening.getByRole('button',{name:'Close screening'}).click();
+  await expect(page.locator('.timeline-clip')).toHaveCount(2);
+  await page.getByRole('link', {name:'Review',exact:true}).click();
+  await expect(page.getByLabel('Sequence checks')).toContainText('Coverage gaps · 0');
   await page.getByRole('link', { name: 'Finish', exact: true }).click();
   await page.getByRole('link', { name: 'Mixer', exact: true }).click();
   const slider = page.getByRole('slider', { name: /Gain for Audio/ });
@@ -194,7 +212,28 @@ try {
   }, null, 2));
   console.log('Native WebView2 qualification passed: import/analysis/edit/save/reopen/render.');
 
-  // Second delivery exercises the dynamic 3D scene in the same real editor.
+  // The batch must advance from the native observer even without a model or external account.
+  const batchPaths = ['first.mp4','second.mp4'].map(file=>path.join(root,file));
+  for (const file of batchPaths) {
+    await page.getByLabel('Absolute output path',{exact:true}).fill(file);
+    await page.getByRole('button',{name:'Add to queue',exact:true}).click();
+  }
+  await page.getByRole('button',{name:'Start queue',exact:true}).click();
+  await expect(page.getByLabel('Delivery queue')).toContainText('2 queued outputs completed.',{timeout:180000});
+  const batchFinal = await invoke('export_status',{id:null,after:null});
+  assert.equal(batchFinal.state,'completed');
+  assert.equal(path.normalize(batchFinal.output),path.normalize(batchPaths[1]));
+  const queued = batchPaths.map(file=>JSON.parse(run(process.env.FFPROBE_PATH,[
+    '-v','error','-count_frames','-show_entries','stream=codec_type,duration,nb_read_frames','-of','json',file
+  ])));
+  for(const info of queued) {
+    assert.equal(Number(info.streams.find(s=>s.codec_type==='video').nb_read_frames),60);
+    assert(Math.abs(Number(info.streams.find(s=>s.codec_type==='audio').duration)-2)<.1);
+  }
+  assert.deepEqual(JSON.parse(await fs.readFile(projectPath,'utf8')),saved);
+  await fs.writeFile(path.join(outputArtifacts,'queue-result.json'),JSON.stringify(queued,null,2));
+
+  // The final delivery exercises the dynamic 3D scene in the same real editor.
   // Generate a moving object in the inspector over the existing picture,
   // save/reopen without flattening it, and compare composited native output
   // to the baseline output above at corresponding source frames.
@@ -253,7 +292,7 @@ try {
   await page.getByRole('button', { name: 'Start export', exact: true }).click();
   const sceneFinal = await until(async () => {
     const snapshot=await invoke('export_status',{id:null,after:null});
-    if(snapshot && snapshot.id!==final.id && ['completed','failed','cancelled'].includes(snapshot.state)) return snapshot;
+    if(snapshot && snapshot.id!==batchFinal.id && snapshot.id!==final.id && ['completed','failed','cancelled'].includes(snapshot.state)) return snapshot;
     // Fail immediately if preparation failed before native export started.
     const alert = await page.locator('.export-dialog [role="alert"]').first().textContent({ timeout: 500 }).catch(()=>null);
     if(alert?.trim()) throw new Error(alert);
@@ -299,6 +338,10 @@ try {
     evidence:'Actual native WebView2 editable scene and same scene renderer frame stream, FFmpeg compositing, baseline comparison',
   },null,2));
   console.log('Native dynamic 3D qualification passed: editable scene, keyframes, reopen, streamed export, measured transparency and motion.');
+  await page.getByRole('button',{name:'Close export',exact:true}).click();
+  await page.getByRole('button',{name:'Close project session'}).click();
+  await expect(page).toHaveURL(/#\/projects$/);
+  await qualifyLongForm({root,run,invoke,until,outputArtifacts});
 } catch (error) {
   console.error('Native journey failed:', error);
   // Useful evidence when the endpoint never opens (no DOM screenshot exists).

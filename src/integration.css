@@ -1,0 +1,224 @@
+.studio .preview-heading {
+  align-items: center;
+  padding: 5px 12px;
+  min-height: 36px;
+  flex-shrink: 0;
+}
+.preview-heading code,
+.review-sheet code,
+.screening code {
+  color: var(--color-accent);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+}
+.monitor-tools,
+.review-sheet .panel-title,
+.coverage,
+.screening header,
+.screening footer,
+.export-checks {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+.monitor-tools button,
+.review-sheet button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  background: var(--color-surface-elevated);
+  border: 1px solid var(--color-border);
+  border-radius: 5px;
+  color: var(--color-text);
+  cursor: pointer;
+}
+.monitor-tools button:is(:hover, [aria-pressed='true']),
+.review-sheet button:hover {
+  color: var(--color-accent);
+  border-color: currentColor;
+}
+.studio .monitor-expanded {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  padding: 12px;
+}
+.monitor-tools input,
+.screening input {
+  flex: 1;
+  accent-color: var(--color-accent);
+}
+.safe-areas,
+.safe-areas:after {
+  position: absolute;
+  inset: 5%;
+  border: 1px dashed currentColor;
+  color: var(--color-text);
+  opacity: 0.8;
+  z-index: 110;
+  pointer-events: none;
+}
+.safe-areas:after {
+  content: '';
+  inset: 5.55%;
+  border-style: solid;
+}
+.review-sheet,
+.scan-report,
+.draft-impact,
+.browser-import,
+.shot-order,
+.export-checks {
+  background: var(--color-surface-sunken);
+  padding: 12px;
+  margin: 10px 0;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  font-size: var(--text-sm);
+}
+.review-sheet .panel-title h2 {
+  margin: 0;
+  font-size: var(--text-md);
+}
+.review-sheet button {
+  width: 100%;
+  margin: 4px 0;
+  font-size: var(--text-sm);
+  text-align: left;
+}
+.review-sheet button span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.coverage {
+  margin: 14px 0;
+  flex-wrap: wrap;
+}
+.coverage span,
+.shot-order label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-wrap: anywhere;
+}
+.shot-order input {
+  width: auto;
+}
+.screening {
+  width: min(960px, 94vw);
+  color: var(--color-text);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  padding: 16px;
+}
+.screening::backdrop {
+  background: var(--color-bg-deep);
+  opacity: 0.85;
+}
+.screening .preview-player {
+  height: 64vh;
+  margin-block: 12px;
+}
+.screening .preview-screen {
+  min-height: 0;
+}
+.browser-import,
+.browser-import input {
+  display: block;
+  max-width: 100%;
+}
+.browser-import input {
+  margin-top: 8px;
+}
+.live-frame img {
+  max-width: 100%;
+}
+.live-stop {
+  position: fixed;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 120;
+  border: 0;
+  background: var(--color-accent);
+  color: var(--color-bg);
+  padding: 9px 14px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.media-dock {
+  display: none;
+}
+@media (min-width: 1150px) {
+  .workspace-top.with-bin {
+    grid-template-columns: clamp(180px, 16vw, 280px) minmax(0, 1fr) clamp(330px, 27vw, 500px);
+  }
+  .with-bin .dock {
+    grid-column: 3;
+    grid-row: 1;
+    border-right: none;
+    border-left: 1px solid var(--line);
+  }
+  .with-bin > .preview-player {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .media-dock {
+    display: block;
+    grid-column: 1;
+    grid-row: 1;
+    overflow: auto;
+    min-height: 0;
+    padding: 12px;
+    border-right: 1px solid var(--line);
+    font-size: var(--text-sm);
+    background: var(--color-surface);
+  }
+  .media-dock header,
+  .media-dock button {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .media-dock header {
+    justify-content: space-between;
+    margin: 2px 0 12px;
+  }
+  .media-dock input,
+  .media-dock button {
+    width: 100%;
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--color-bg);
+    color: var(--color-text);
+    font: inherit;
+  }
+  .media-dock button {
+    margin-top: 6px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .media-dock button:hover {
+    border-color: var(--color-accent);
+  }
+  .media-dock button span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .media-dock small {
+    display: block;
+    color: var(--muted);
+    margin-top: 4px;
+  }
+  .media-dock img {
+    width: 34%;
+    aspect-ratio: 1.5;
+    object-fit: cover;
+    border-radius: 3px;
+  }
+}

@@ -2,7 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useState } from 'react';
 import type { Asset } from './project';
 import { native } from './store';
-import { mediaUrl } from './playback';
+import { browserPoster } from './footage';
+import { attachedFile, mediaUrl } from './playback';
 
 export const assetFingerprint = (asset: Asset) => JSON.stringify([asset.id,asset.sourcePath,asset.sizeBytes,asset.modifiedNs]);
 type CachedPreview = {image?:string;peaks?:number[];error?:string};
@@ -21,8 +22,9 @@ function jpegData(bytes:number[]) {
 }
 /** One fingerprint-keyed preview request shared by bins and all timeline instances. */
 export function cachedMediaPreview(asset:Asset):Promise<CachedPreview> {
-  if(!native||asset.kind==='scene3d')return Promise.resolve({});
+  if(asset.kind==='scene3d'||(!native&&!attachedFile(asset.id)))return Promise.resolve({});
   const key=assetFingerprint(asset);
+  if(!native)return touch(previews,key)??boundedSet(previews,key,browserPoster(asset).catch(()=>({error:'Preview unavailable'})),128);
   return touch(previews,key)??boundedSet(previews,key,invoke<{thumbnail:number[]|null;peaks:number[]|null}>('media_preview',{id:asset.id}).then(data=>({
     image:Array.isArray(data?.thumbnail)?jpegData(data.thumbnail):undefined,
     peaks:Array.isArray(data?.peaks)&&data.peaks.length>0&&data.peaks.length<=2000&&data.peaks.every(v=>Number.isFinite(v)&&v>=0&&v<=1)?data.peaks:undefined,
@@ -30,8 +32,15 @@ export function cachedMediaPreview(asset:Asset):Promise<CachedPreview> {
 }
 export function useCachedMediaPreview(asset:Asset,enabled=true) {
   const key=assetFingerprint(asset);
+  const [version,refresh]=useState(0);
+  useEffect(()=>{
+    if(native)return;
+    const change=(e:Event)=>{if((e as CustomEvent).detail===asset.id) refresh(v=>v+1);};
+    window.addEventListener('studiocut-media-attached',change);
+    return ()=>window.removeEventListener('studiocut-media-attached',change);
+  },[asset.id]);
   const [record,setRecord]=useState<{key:string;data:CachedPreview}|null>(null);
-  useEffect(()=>{if(!enabled)return;let live=true;void cachedMediaPreview(asset).then(data=>{if(live)setRecord({key,data});});return()=>{live=false;};},[key,enabled]);
+  useEffect(()=>{if(!enabled)return;let live=true;void cachedMediaPreview(asset).then(data=>{if(live)setRecord({key,data});});return()=>{live=false;};},[key,enabled,version]);
   return record?.key===key?record.data:{};
 }
 
@@ -40,7 +49,7 @@ export function useCachedMediaPreview(asset:Asset,enabled=true) {
 const urls=new Map<string,Promise<string>>();
 const frames=new Map<string,Promise<string|null>>();
 let attachmentGeneration=0;
-if(typeof window!=='undefined')window.addEventListener('studiocut-media-attached',()=>{if(!native){attachmentGeneration++;urls.clear();frames.clear();}});
+if(typeof window!=='undefined')window.addEventListener('studiocut-media-attached',()=>{if(!native){attachmentGeneration++;previews.clear();urls.clear();frames.clear();}});
 export function frameGeneration(){return attachmentGeneration;}
 const jobs:Array<()=>Promise<void>>=[];
 let decoding=0;

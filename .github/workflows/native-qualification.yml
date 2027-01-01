@@ -1,11 +1,11 @@
 # A separate native WebView2 qualification. Runs for app or harness changes
-# only on the upgrade branch, or by explicit dispatch.
+# on the upgrade and integration branches, or by explicit dispatch.
 # No production settings, signing keys, or license files are used.
 name: Native WebView2 qualification
 on:
   workflow_dispatch:
   push:
-    branches: [upgrade/ai-editing-os]
+    branches: [upgrade/ai-editing-os, integration/studio-os]
     paths:
       - '.github/workflows/native-qualification.yml'
       - 'scripts/qa/native-webview*.mjs'
@@ -21,7 +21,7 @@ jobs:
   native-webview:
     name: Native Windows debug WebView2 journey
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -55,7 +55,7 @@ jobs:
           FFMPEG_PATH: ${{ github.workspace }}/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe
           FFPROBE_PATH: ${{ github.workspace }}/src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe
         run: node scripts/qa/native-webview.mjs
-        timeout-minutes: 12
+        timeout-minutes: 35
       - name: Upload native qualification evidence
         if: always()
         uses: actions/upload-artifact@v4

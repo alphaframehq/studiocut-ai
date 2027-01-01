@@ -1,4 +1,8 @@
-import { useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import {useDeliveryQueue, startBatch, dropDelivery, addDelivery} from './deliveryQueue';
+import { inspectSequence } from './sequence';
+import { studioHref } from './routes';
+import { useMemo, useRef, useState } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useProject } from './store';
 import { getEncoderPreference, getExportUseProxy, getStyleDna, setExportUseProxy } from './preferences';
@@ -24,7 +28,7 @@ const presets = [
   { id: 'reels', label: 'Reels · 9:16', aspect: 'vertical', height: 1920, fill: 'cover' },
 ] as const;
 export function ExportModal({ hidden = false }: { hidden?: boolean }) {
-  const { project, busy, recovery } = useProject();
+  const { project, busy, recovery } = useProject(useShallow(({ frame: _frame, ...rest }) => rest));
   const faceTracks = project ? activeFaceTracks(project) : {};
   const dialog = useRef<HTMLDialogElement>(null);
   const {job, projectId:jobProject, connectionError, cancellationRequested} = useNativeExportJob();
@@ -64,6 +68,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
     return tracks;
   })();
   const faceTrackCount = Object.keys(exportFaceTracks).length;
+  const coverage = useMemo(() => project && inspectSequence(project), [project]);
   const preflight = project ? renderPreflight(project, fps) : null;
   const sceneCount = project ? activeSceneAssets(project).length : 0;
   const sceneError = project ? sceneDeliveryError(project,{height,fps,aspect,fill,useProxy}) : null;
@@ -102,6 +107,21 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
       setPending(false);
     }
   }
+  const queue=useDeliveryQueue();
+  const deliverySettings=()=>({
+                    container,
+                    height,
+                    fps,
+                    encoder,
+                    aspect,
+                    fill,
+                    useProxy,
+                    trackGains: mixerGainsForProject(
+                      project!,
+                      project!.tracks.filter((t) => t.kind === 'audio').map((t) => t.id),
+                    ),
+                    faceTracks: exportFaceTracks,
+                });
   const close = () => { dialog.current?.close(); };
   return (
     <>
@@ -152,6 +172,10 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
             Add or enable a video, still image or audio clip before exporting. Muted and solo-excluded tracks do not count.
           </p>
         )}
+        {project && coverage && coverage.end > 0 && <div className="export-checks">
+            <span>{coverage.issues.length} picture or audio gaps</span>
+            <a href={studioHref(project.id,'review')} onClick={close}>Review sequence checks →</a>
+          </div>}
         {preflight && <section aria-label="Render preflight">
           <p>{preflight.activeMediaClips} active media clips · {preflight.limit} decoder budget per range · {preflight.durationSeconds.toFixed(1)} seconds · {preflight.videoClips} picture + {preflight.audioClips} audio entries.</p>
           {preflight.error && <p className="finish-warning" role="alert">{preflight.error}</p>}
@@ -162,7 +186,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!project || !isTauri() || !hasClips || preflight?.error || sceneError || masterError || pending || active(job)) return;
+            if (!project || !isTauri() || !hasClips || preflight?.error || sceneError || masterError || queue.running || queue.items.length || pending || active(job)) return;
             if (!output.toLowerCase().endsWith('.' + container)) {
               setError('Choose a file ending in .' + container);
               return;
@@ -171,20 +195,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
             setError('');
             try {
               registerNativeExport(
-                await startSceneAwareExport(project, output, {
-                    container,
-                    height,
-                    fps,
-                    encoder,
-                    aspect,
-                    fill,
-                    useProxy,
-                    trackGains: mixerGainsForProject(
-                      project,
-                      project.tracks.filter((t) => t.kind === 'audio').map((t) => t.id),
-                    ),
-                    faceTracks: exportFaceTracks,
-                }), project.id,
+                await startSceneAwareExport(project, output, deliverySettings()), project.id,
               );
             } catch (e) {
               setError(String(e));
@@ -193,7 +204,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
             }
           }}
         >
-          <fieldset disabled={active(job) || pending}>
+          <fieldset disabled={active(job) || pending || queue.running}>
             <legend>Output settings</legend>
             <div className="finish-grid" role="group" aria-label="Platform preset">
               <button
@@ -285,6 +296,7 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
                     setHeight(Number(e.target.value));
                   }}
                 >
+                  <option value={360}>{exportWidth(aspect,360)} × 360 · Review copy</option>
                   <option value={1080}>{exportWidth(aspect, 1080)} × 1080</option>
                   {aspect === 'vertical' && <option value={1920}>1080 × 1920 · Full HD</option>}
                   <option value={2160}>{exportWidth(aspect, 2160)} × 2160</option>
@@ -360,16 +372,33 @@ export function ExportModal({ hidden = false }: { hidden?: boolean }) {
                   Browse…
                 </button>
               )}
+              {isTauri() && <button type="button" className="button secondary"
+                disabled={!hasClips || !!preflight?.error || !!sceneError || masterError || !output.trim() || queue.items.length>=8}
+                onClick={()=>{
+                  if(!project)return;
+                  try{addDelivery(project,output,deliverySettings());setOutput('');setError('');}
+                  catch(e){setError(String(e));}
+                }}>Add to queue</button>}
               <button
                 className="button primary"
                 type="submit"
-                disabled={!isTauri() || !hasClips || !!preflight?.error || !!sceneError || masterError || !output.trim()}
+                disabled={!!queue.items.length || !isTauri() || !hasClips || !!preflight?.error || !!sceneError || masterError || !output.trim()}
               >
                 Start export
               </button>
             </div>
           </fieldset>
         </form>
+        {isTauri() && (queue.items.length>0||queue.message) && <section aria-label="Delivery queue">
+          <h3>Delivery queue · {queue.items.length} waiting</h3>
+          {queue.items.length>0 && <p>Session only. Edits clear waiting outputs. A failed or cancelled render stops the batch.</p>}
+          {queue.items.map(item=><p key={item.id}>
+            {item.output} · {item.settings.height}p · {item.settings.fps} fps · {item.settings.encoder} · r{item.revision}
+            <button className="button secondary" onClick={()=>dropDelivery(item.id)}>Remove from queue</button>
+          </p>)}
+          {queue.items.length>0 && !queue.running && <button className="button primary" disabled={pending||active(job)||busy} onClick={()=>void startBatch()}>Start queue</button>}
+          {queue.message && <p role="status">{queue.message}</p>}
+        </section>}
         {job && (
           <section className="export-progress" aria-live="polite">
             <strong>

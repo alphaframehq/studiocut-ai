@@ -299,6 +299,9 @@ fn cube_settings_and_progress_validation() {
     assert_eq!(parse_progress("out_time_us=NaN", 1.0), None);
     assert_eq!(parse_progress("out_time_us=-1", 1.0), None);
     let mut config = settings();
+    config.height = 360;
+    assert!(config.validate().is_ok());
+    assert_eq!(config.width(), 640);
     config.height = 720;
     assert!(config.validate().is_err());
 }

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, Scissors, Undo2, Redo2, Trash2 } from 'lucide-react';
 import { useProject } from './store';
 import { studioHref } from './routes';
+import { timecode } from './sequence';
 import { TimelineVisual } from './TimelineVisual';
 import { audible, newId, timelineEnd, type Clip, type Track } from './timeline';
 
@@ -168,7 +169,7 @@ export function Timeline() {
     const d = dragRef.current;
     if (!d || !project) return;
     let current = d.original + Math.round(((event.clientX - d.x) / zoom) * fps);
-    if (!snapping) { setDrag({ ...d, current: Math.max(0, current) }); return; }
+    if (!snapping || event.altKey) { setDrag({ ...d, current: Math.max(0, current) }); return; }
     // Snap-to-edge: clip edges magnetise to other clips, the playhead and 0.
     const clip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === d.id);
     const points = new Set<number>([0, Math.round(frame)]);
@@ -364,7 +365,7 @@ export function Timeline() {
         <button aria-label="Redo" disabled={busy || !history.future.length} onClick={() => void undo(true)}>
           <Redo2 size={15} />
         </button>
-        <button aria-label="Snap to clip edges" aria-pressed={snapping} onClick={() => setSnapping(v => !v)}>Snap</button>
+        <button title="Hold Alt while dragging to bypass snapping" aria-label="Snap to clip edges" aria-pressed={snapping} onClick={() => setSnapping(v => !v)}>Snap</button>
         <button aria-label="Multi-select clips" aria-pressed={batch} onClick={setBatchMode}>Multi-select</button>
         <button aria-label="Razor tool" disabled={batch} aria-pressed={razor} onClick={() => setRazor(!razor)}>
           <Scissors size={15} /> Razor
@@ -479,8 +480,11 @@ export function Timeline() {
         >
           ›
         </button>
+        <button aria-label="Previous frame" disabled={frame <= 0} onClick={()=>seek(frame-1)}>−1f</button>
+        <button aria-label="Next frame" disabled={frame >= end} onClick={()=>seek(frame+1)}>+1f</button>
+        <input aria-label="Scrub sequence" type="range" min={0} max={end} disabled={!end} value={Math.round(frame)} onChange={e=>seek(e.currentTarget.valueAsNumber)}/>
         <output aria-label="Playhead time">
-          {(frame / fps).toFixed(2)}s / {(end / fps).toFixed(2)}s
+          {timecode(frame,fps)} / {timecode(end,fps)}
         </output>
         <label>
           Playhead frame

@@ -1,4 +1,6 @@
-# Color, audio and export milestone
+# StudioCut integration and qualification
+
+The current implementation plan is [Studio OS](docs/STUDIO_OS.md). See [integrated status](docs/STUDIO_OS_STATUS.md) for working journeys and remaining qualification, [crew flow](docs/AGENT_FLOW.md) for provider rules and [dynamic studio](docs/DYNAMIC_STUDIO_CORE.md) for scene limits. The following history records the earlier color, audio and export milestone.
 
 ## Goal and users
 Editors can finish local projects and export a validated MP4/MOV without changing originals. Working means real FFmpeg output, FFprobe validation, observable progress, cancellation and atomic publication.
@@ -34,20 +36,20 @@ Deliver the requested milestone as one end-to-end desktop channel.
 
 Verification: all 21 Rust tests passed, including real 1080p MP4/30 fps, 4K MOV/24 fps and 1080p MP4/60 fps exports, CPU fallback, save/reopen and cancellation. npm build, cargo check/build/fmt passed. Browser modal checked at 390/1280px; audio controls on mobile and grading undo/redo on desktop passed. Native IPC through the actual desktop WebView and hardware acceleration on supported machines remain Phase 2 checks.
 
-Implementation limits: 128 active media clips per render bounds decoder usage; one active job, latest snapshot retained until the next job/app exit. Generated CC0 presets are bundled as deterministic lookup-table formulas, with licensing in src-tauri/luts/LICENSE.txt. Output publication requires same-filesystem hard-link support; unsupported filesystems fail safely rather than fall back to non-atomic copying.
+Implementation limits: 128 active media entries per compiled graph, lossless partitioning at safe cuts, one active native job, latest snapshot retained until the next job/app exit. Generated CC0 presets are bundled as deterministic lookup-table formulas, with licensing in src-tauri/luts/LICENSE.txt. Output publication requires same-filesystem hard-link support; unsupported filesystems fail safely rather than fall back to non-atomic copying.
 Acceptance: an editor can export a local timeline, observe progress, cancel it without residue, and receive only a validated finished output.
 
 ## Phase 2: Native release qualification
 Qualify the existing milestone on supported desktop hardware; no new functionality in this run.
-- [x] Verify native IPC/UI and OS-specific hardware encoders on Windows/macOS/Linux.
+- [ ] Verify native IPC/UI and OS-specific hardware encoders on Windows/macOS/Linux.
   - [x] Real requests for NVENC, VideoToolbox, AMF and QSV verified disclosed libx264 CPU fallback in Linux integration tests.
-  - [x] Native WebView IPC/UI, file dialogs and successful hardware encoding on supported Windows/macOS/Linux desktops.
-- [x] Compare representative grading, captions and mastering against exported reference media.
+  - [ ] Native WebView IPC/UI, file dialogs and successful hardware encoding on supported Windows/macOS/Linux desktops.
+- [ ] Compare representative grading, captions and mastering against exported reference media.
   - [x] Imported LUT, brightness, contrast, saturation and color balance: three decoded frames match independently encoded reference frames exactly.
   - [x] Four caption presets: seven frames each across caption and active-word boundaries match independent ASS reference exports (RGB PSNR above 38 dB; caption-region mean absolute error below one 8-bit code value).
   - [x] Normal-speed mastering: full duration, reference PCM comparison, ducking and music recovery pass.
   - [x] Delayed, speed-adjusted mastering: existing export tests and new signal regressions pass at 0.5x, 1x, 1.5x and 2x speeds.
-  - [x] Human review of representative editorial footage remains open.
+  - [ ] Complete human review of representative editorial footage.
 Acceptance: documented platform evidence establishes release readiness; no claim of platform verification from this Linux container.
 
 ### Qualification evidence — 2026-11-22
@@ -64,4 +66,4 @@ Acceptance: documented platform evidence establishes release readiness; no claim
 ### Remaining platform acceptance
 On each supported OS record OS/architecture, FFmpeg build, GPU/driver, selected encoder, output codec and decoded audio/video duration. Through the native WebView, import media, apply grading/captions/mastering, export with progress, close/reopen the modal, cancel another export and verify cleanup, then play the finished file. Verify native save/reopen and file dialogs locally. Run `cargo test --locked --manifest-path src-tauri/Cargo.toml --test qualification -- --nocapture` and the full build/test suite; compare representative real footage by eye/ear before sign-off.
 
-No Phase 3 is defined in this plan. Finish native platform evidence and human footage review before proposing another milestone.
+Keep release sign-off open until platform evidence and human footage review are recorded.

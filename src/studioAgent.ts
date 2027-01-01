@@ -57,7 +57,7 @@ export type Evidence = {
   sound?: { integratedLufs: number; gainDb: number };
   unavailable: string[];
 };
-export async function inspectShot(project: Project, clipId: string, step: (s: string) => void) {
+export async function inspectShot(project: Project, clipId: string, step: (s: string) => void, check: () => void = () => {}) {
   const clip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === clipId);
   const asset = project.assets.find((a) => a.id === clip?.assetId);
   if (!clip || !asset || clip.caption || (asset.kind === 'image' || asset.kind === 'scene3d'))
@@ -68,6 +68,7 @@ export async function inspectShot(project: Project, clipId: string, step: (s: st
   const result: Evidence = { revision: project.revision, clipId, unavailable: [] };
   // Run serially to avoid competing FFmpeg decoders on a single workstation.
   if (asset.kind === 'video') {
+    check();
     step('Finding scene changes');
     try {
       result.scenes = await invoke<Scene[]>('detect_scenes', { ...snapshot, threshold: 0.4 });
@@ -76,6 +77,7 @@ export async function inspectShot(project: Project, clipId: string, step: (s: st
     }
   }
   if (asset.audioStream !== null) {
+    check();
     step('Finding dialogue gaps');
     try {
       result.pauses = await invoke<Cut[]>('detect_silence', {
@@ -85,6 +87,7 @@ export async function inspectShot(project: Project, clipId: string, step: (s: st
     } catch {
       result.unavailable.push('Silence detection');
     }
+    check();
     step('Measuring dialogue level');
     try {
       result.sound = await invoke('measure_loudness', snapshot);
@@ -123,13 +126,17 @@ export function projectBrief(project: Project, memory: Memory, evidence: Evidenc
 
 // Deterministic assembly is available without a language model. The resulting
 // EDL uses exactly the same validation, review and undo path as a cloud draft.
-export function assemble(project: Project, scope: ContextScope = wholeProject): Edl {
+export function assemble(project: Project, scope: ContextScope = wholeProject, order: string[] = []): Edl {
   const scoped = scopedProject(project, scope);
+  const visuals = scoped.assets.filter(a=>a.kind!=='audio');
+  if(order.length && (scope.kind==='scene' || scope.kind==='clip' || new Set(order).size!==order.length || order.some(id=>!visuals.some(a=>a.id===id))))
+    throw new Error('Choose distinct visual sources inside the current scope.');
+  const ordered=order.length ? order.map(id=>visuals.find(a=>a.id===id)!) : visuals;
   const candidates = scope.kind === 'clip' || scope.kind === 'scene'
     ? scoped.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips).sort((a,b)=>a.start-b.start)
         .map(c => ({asset:scoped.assets.find(a=>a.id===c.assetId)!, sourceIn:c.sourceIn,
           duration:Math.floor(c.duration * (c.effects?.finishing?.speed ?? 1))}))
-    : scoped.assets.filter(a=>a.kind !== 'audio').map(asset=>({
+    : ordered.map(asset=>({
         asset, sourceIn:0, duration:asset.kind==='image'?5*project.settings.fps:sourceFrameLimit(asset,project.settings.fps)}));
   if (!candidates.length) throw new Error('No visual media in this scope. Choose a bin or visual clip.');
   const operations: Operation[] = [];

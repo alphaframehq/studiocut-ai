@@ -6,12 +6,20 @@ import { gainAt } from './effects';
 import { gainDbToLinear, mixerGainDb } from './AudioMixer';
 
 const attachments = new Map<string, { url: string; file: File }>();
+export function attachedFile(id: string) { return attachments.get(id)?.file; }
+export function releaseAttachments(keep: Set<string>) {
+  for (const [id, {url}] of attachments) if (!keep.has(id)) {
+    URL.revokeObjectURL(url);
+    attachments.delete(id);
+    window.dispatchEvent(new CustomEvent('studiocut-media-attached',{detail:id}));
+  }
+}
 export function attachMedia(asset: Asset, file: File) {
   if (file.size !== asset.sizeBytes || (file.name !== asset.name && file.name !== asset.sourcePath.split(/[\\/]/).pop())) throw new Error('Choose the original file with the same name and size.');
   const previous = attachments.get(asset.id);
   if (previous) URL.revokeObjectURL(previous.url);
   attachments.set(asset.id, { file, url: URL.createObjectURL(file) });
-  window.dispatchEvent(new Event('studiocut-media-attached'));
+  window.dispatchEvent(new CustomEvent('studiocut-media-attached',{detail:asset.id}));
 }
 export async function mediaUrl(asset: Asset): Promise<string> {
   if(asset.kind==='scene3d')throw new Error('Virtual 3D layers use the scene renderer, not a file URL.');

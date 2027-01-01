@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { releaseAttachments } from './playback';
 import { validateProject, validateRenderChange, createSceneAsset, updateSceneAsset, sceneAssetsChanged, MAX_PROJECT_BYTES, type RenderSettings, type Project, type Marker } from './project';
 import { addCaptions, rippleDelete } from './analysis';
 import { compileEdl } from './edl';
@@ -606,3 +607,9 @@ export const useProject = create<State>((set, get) => ({
     }
   },
 }));
+
+if (!native) useProject.subscribe((now, prev) => {
+  if (now.session !== prev.session) releaseAttachments(new Set());
+  else if (now.project?.assets !== prev.project?.assets && (now.project?.assets.length ?? 0) < (prev.project?.assets.length ?? 0))
+    releaseAttachments(new Set(now.project?.assets.map(a=>a.id)));
+});

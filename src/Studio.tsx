@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow';
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import {
   AudioLines,
@@ -19,8 +20,11 @@ import {
 } from 'lucide-react';
 import { native, useProject } from './store';
 import { getRecentProjects } from './preferences';
+import { QuickBin } from './QuickBin';
 import { MediaLibrary } from './MediaLibrary';
 import { Timeline } from './TimelinePanel';
+import { SequenceReview } from './SequenceReview';
+import './integration.css';
 import { Preview } from './Preview';
 import { AnalysisPanel } from './AnalysisPanel';
 import { DirectorPanel } from './DirectorPanel';
@@ -75,7 +79,7 @@ export function Projects({
   close: () => void;
   requested?: string;
 }) {
-  const { project, busy, autosaving, saved } = useProject();
+  const { project, busy, autosaving, saved } = useProject(useShallow(({ frame: _frame, ...rest }) => rest));
   const files = native ? getRecentProjects() : [];
   const disabled = busy || autosaving;
   return (
@@ -165,7 +169,7 @@ export function Projects({
       ) : (
         <p className="browser-hint">
           <Monitor size={18} />
-          Open a .studiocut file to edit a timeline. Use the desktop app for FFmpeg import, AI tools and video
+          Import short clips or open a .studiocut file. Use the desktop app for FFmpeg analysis, AI tools and video
           export.
         </p>
       )}
@@ -174,7 +178,7 @@ export function Projects({
 }
 
 function WorkflowPanel({ stage, projectId, openExport }: { stage: 'edit' | 'review' | 'deliver'; projectId: string; openExport: () => void }) {
-  const { project, selected, saved } = useProject();
+  const { project, selected, saved } = useProject(useShallow(({ frame: _frame, ...rest }) => rest));
   const [sourceOpen,setSourceOpen]=useState(false);
   const sourceAsset=project?.assets.find(a=>a.id===project.tracks.flatMap(t=>t.clips).find(c=>c.id===selected)?.assetId);
   if (!project) return null;
@@ -199,7 +203,7 @@ function WorkflowPanel({ stage, projectId, openExport }: { stage: 'edit' | 'revi
         <li>{saved ? 'Project saved' : 'Save your project before delivery'}</li>
       </ul>
       <p>Inspect picture and sound in the monitor; some finishing and layer effects require a render check. These indicators are project facts, not a quality certification.</p>
-      {stage === 'review' ? <><a className="button secondary" href={studioHref(projectId, 'director')}>Review AI proposals</a><a className="button secondary" href={studioHref(projectId, 'finish')}>Check picture and sound</a><a className="button primary" href={studioHref(projectId, 'deliver')}>Continue to delivery</a></> : <><p>{native ? 'Choose file settings, render and see job progress. Original media is preserved.' : 'Rendering requires the desktop app. You can download the project from this browser.'}</p><button className="button primary" onClick={openExport}>Output settings &amp; render jobs</button><a className="button secondary" href={studioHref(projectId, 'review')}>Back to review</a></>}
+      {stage === 'review' ? <><SequenceReview/><a className="button secondary" href={studioHref(projectId, 'director')}>Review AI proposals</a><a className="button secondary" href={studioHref(projectId, 'finish')}>Check picture and sound</a><a className="button primary" href={studioHref(projectId, 'deliver')}>Continue to delivery</a></> : <><p>{native ? 'Choose file settings, render and see job progress. Original media is preserved.' : 'Rendering requires the desktop app. You can download the project from this browser.'}</p><button className="button primary" onClick={openExport}>Output settings &amp; render jobs</button><a className="button secondary" href={studioHref(projectId, 'review')}>Back to review</a></>}
     </>}
   </section>;
 }
@@ -260,7 +264,8 @@ export function Studio({ route, openExport }: { route: StudioRoute; openExport: 
         </nav>}
       </div>
       <div className="stage" ref={stage} style={{ '--timeline-size': height + '%' } as CSSProperties}>
-        <div className="workspace-top">
+        <div className={'workspace-top'+(route.stage==='media'?'':' with-bin')}>
+          {route.stage!=='media' && <QuickBin/>}
           <Dock route={route} projectId={projectId} openExport={openExport} />
           <Preview />
         </div>

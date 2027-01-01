@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow';
 import { Component, StrictMode, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ArrowRight, Download, LockKeyhole, Save, Scissors, X } from 'lucide-react';
@@ -60,7 +61,7 @@ function App() {
     autosave,
     recoverProject,
     discardRecovery,
-  } = useProject();
+  } = useProject(useShallow(({ frame: _frame, ...rest }) => rest));
   const [locationRoute, setRoute] = useState(() => currentRoute());
   const pendingDeepLink = useRef(locationRoute.stage === 'projects' ? null : locationRoute);
   const lastSession = useRef(0);
