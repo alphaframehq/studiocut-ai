@@ -130,6 +130,18 @@ try {
   await page.getByRole('button', { name: 'Append to timeline', exact: true }).click();
   await expect(page.locator('.timeline-clip')).toHaveCount(2, { timeout: 30000 });
   await page.getByRole('link', { name: 'AI Director', exact: true }).click();
+  const router = page.locator('details.model-router');
+  await router.locator('summary').click();
+  await router.getByLabel('API calls per run').selectOption('0');
+  await router.getByRole('button', {name:'Check local tools'}).click();
+  await expect(router.locator('.router-facts strong')).toContainText('GiB available', {timeout:15000});
+  await expect(page.getByRole('button',{name:'Suggest titles & hooks'})).toBeDisabled();
+  await expect(page.getByLabel(/I approve sending/)).toHaveCount(0);
+  await router.getByLabel('Editing task').selectOption('assembly');
+  await expect(router.getByRole('button',{name:'Review local assembly'})).toBeEnabled();
+  await router.locator('summary').scrollIntoViewIfNeeded();
+  await page.screenshot({path:path.join(outputArtifacts,'native-router.png')});
+  await router.locator('summary').click();
   await page.getByRole('button', { name: 'Scan sequence (1)', exact: true }).click();
   await expect(page.locator('.scan-report')).toContainText('1 shot scanned', {timeout: 30000});
   await expect(page.locator('.scan-report')).not.toContainText('Unavailable');

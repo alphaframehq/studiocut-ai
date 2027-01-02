@@ -1,0 +1,70 @@
+.director-setup .model-router {
+  background: var(--color-surface-elevated);
+  border-color: var(--color-border-strong);
+  margin-top: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.model-router summary span {
+  color: var(--color-accent);
+  margin-left: var(--space-2);
+  font-variant-numeric: tabular-nums;
+}
+.model-router .router-limits {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(116px, 1fr));
+  gap: var(--space-2);
+}
+.router-limits label {
+  min-width: 0;
+}
+.model-router .router-limits label {
+  margin: 0;
+}
+.model-router .button {
+  margin: 4px 4px 4px 0;
+  padding: 8px 10px;
+  min-height: 34px;
+}
+.router-plan,
+.router-facts {
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+  background: var(--color-surface-sunken);
+  margin-top: var(--space-3);
+}
+.router-plan strong,
+.router-plan a {
+  color: var(--color-accent);
+}
+.router-pass {
+  display: grid;
+  gap: 4px;
+  border-top: 1px solid var(--color-border);
+  margin-top: 10px;
+  padding-top: 8px;
+}
+.router-pass span {
+  color: var(--color-text-soft);
+  font-variant-numeric: tabular-nums;
+}
+.model-router p {
+  margin: 8px 0;
+  line-height: 1.45;
+}
+.router-plan > :last-child,
+.model-router fieldset {
+  margin-bottom: 0;
+}
+.memory-search > div {
+  border-top: 1px solid var(--color-border);
+  padding: 6px 0;
+}
+.memory-search p {
+  overflow-wrap: anywhere;
+  margin: 5px 0;
+}
+.memory-search > div p {
+  max-height: 100px;
+  overflow: auto;
+}

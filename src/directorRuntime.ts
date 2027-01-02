@@ -61,6 +61,8 @@ function validConfig(value: unknown): value is DirectorConfig {
 }
 
 export function validateRoute(config: DirectorConfig) {
+  if (config?.provider === 'ollama' && /cloud|@|embed/i.test(config.model))
+    throw new Error('Choose an installed local Ollama chat model. Cloud aliases cannot use a local route.');
   if (!validConfig(config)) throw new Error('Choose a model, valid endpoint and 256–8192 output tokens before assigning a role.');
 }
 

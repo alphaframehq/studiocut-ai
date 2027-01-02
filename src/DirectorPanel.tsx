@@ -1,4 +1,7 @@
 import { useShallow } from 'zustand/react/shallow';
+import { ModelRouterPanel, inspectLocal } from './ModelRouterPanel';
+import { budgetError, fits, localEndpoint, readLimits, saveLimits, type Row } from './modelRouter';
+import { MemorySearch } from './MemorySearch';
 import { DirectionFile } from './DirectionFile';
 import { scenesFromMarkers } from './sequence';
 import { Screening } from './Preview';
@@ -150,6 +153,8 @@ export function DirectorPanel() {
     setGuidanceWarning(writeGuidance(project!.id,next)?'':'Guidance could not be saved. Keep each field within 600 UTF-8 bytes; edits are retained for this session.');
   }
   const [routes, setRoutes] = useState<RoleRoutes>(() => readRoutes(project?.id ?? ''));
+  const [limits, setLimits] = useState(() => readLimits(project?.id ?? ''));
+  const [priorSetup, setPriorSetup] = useState<{config:Config; routes:RoleRoutes; crew:boolean} | null>(null);
   const [monitor, setMonitor] = useState<MonitorRow[] | null>(null);
   const [routeWarning, setRouteWarning] = useState('');
   const [checkpoint, setCheckpoint] = useState<CrewCheckpoint | null>(() => project ? readCheckpoint(project) : null);
@@ -248,6 +253,8 @@ export function DirectorPanel() {
     setScope(wholeProject);
     setScopeRevision(project?.revision ?? 0);
     setRoutes(readRoutes(project?.id ?? ''));
+    setLimits(readLimits(project?.id ?? ''));
+    setPriorSetup(null);
     setMonitor(null);
     setCheckpoint(project ? readCheckpoint(project) : null);
     setContext(null);
@@ -468,6 +475,7 @@ export function DirectorPanel() {
   }, [
     config.model,
     config.maxTokens,
+    limits,
     scopeKey,
     scopeRevision,
     goal,
@@ -643,7 +651,55 @@ export function DirectorPanel() {
   });
   const knownBlocked = runRoutes.some(r=>readinessBlocked(currentReadiness(r.config)));
   const runCloud = runRoutes.some((r) => r.config.provider !== 'ollama');
-  const requestCloud = cloud || runCloud;
+  const editBlock = budgetError(runRoutes,limits);
+  const titleBlock = budgetError([{role:'Titles',config}],limits);
+  const requestCloud = (cloud && !titleBlock) || (runCloud && !editBlock);
+  function loadSetup(next: {config: Config; routes: RoleRoutes; crew:boolean}) {
+    modelRequest.current++;
+    setConfig({...next.config});
+    setCrew(next.crew);
+    setRoutes(next.routes);
+    setModels([]);
+    setModelsLoading(false);
+    setModelsError('');
+    setModelsNote('');
+    setModelMode('list');
+    setCustomModel('');
+    setConnectionKeyNote('');
+    setSavedConnectionId('');
+    setHasKey(false);
+    if (key.current) key.current.value='';
+    setConsent(false);
+    setMonitor(null);
+    setVisionEnabled(false);
+    setPinsOnly(false);
+    setVisionPreview('');
+    setError('');
+    setStatus('');
+    setReadinessEpoch(v=>v+1);
+  }
+  function usePlan(rows:Row[]) {
+    if (working || !rows.length || budgetError(rows,limits)) return;
+    if (!priorSetup) setPriorSetup({config,routes,crew});
+    const group = rows.length === roleNames.length;
+    const proposed = group ? Object.fromEntries(rows.map(r=>[r.role,r.config])) : routes;
+    loadSetup({config:rows[0].config, routes:proposed, crew:group});
+  }
+  async function guardRun(rows:Row[]) {
+    const problem = budgetError(rows,limits);
+    if (problem) throw new Error(problem);
+    if (rows.some(row=>row.config.provider!=='ollama') && !consent)
+      throw new Error('Approve the current route before sending.');
+    const locals=rows.filter(r=>r.config.provider==='ollama' && r.config.endpoint===localEndpoint);
+    if (priorSetup && locals.length) {
+      setConsent(false);
+      const facts = await inspectLocal();
+      if (locals.some(row=>!facts.models.some(m=>m.name===row.config.model && fits(facts,m))))
+        throw new Error('Local model unavailable or RAM has changed. Check local tools again. No generation started.');
+    }
+    if (stop.current || useProject.getState().project !== project)
+      throw new Error('Project changed before dispatch. No generation started.');
+  }
   const tokenAllowance = runRoutes.reduce((sum, r) => sum + r.config.maxTokens, 0);
   function assignRole(role: CrewRole, assign: boolean) {
     try {
@@ -653,7 +709,8 @@ export function DirectorPanel() {
         next[role] = { ...config };
       } else delete next[role];
       setRoutes(next);
-      setRouteWarning(writeRoutes(project!.id, next) ? '' : 'Role routes are session only: local storage unavailable.');
+      if (!priorSetup)
+        setRouteWarning(writeRoutes(project!.id, next) ? '' : 'Role routes are session only: local storage unavailable.');
     } catch (e) { setRouteWarning(String(e)); }
   }
   function saveCheckpoint(next: CrewCheckpoint | null) {
@@ -788,13 +845,13 @@ export function DirectorPanel() {
         setPendingModifiedOp(null);
         refreshFeedback();
       }
-      if (runCloud && !consent) throw new Error('Confirm provider access before sending.');
+      await guardRun(runRoutes);
       setMonitor(monitorRows(runRoutes,true).map(r=>({...r,task:'Checking local credentials before any model call'})));
       const checkedReadiness = await checkReadiness(runRoutes.map(r=>r.config));
       setReadiness(prev=>({...prev,...checkedReadiness}));
       const initialRows = monitorRows(runRoutes, true).map(row=>{
         const facts=checkedReadiness[readinessKey(row.config)];
-        return readinessBlocked(facts)
+        return readinessBlocked(facts) || (priorSetup && (facts.configuration.state !== 'ready' || facts.credential.state !== 'ready' || facts.availability.state === 'blocked'))
           ? {...row,state:'Blocked' as const,task:'Check setup',detail:readinessDetail(facts)}
           : {...row,detail:readinessDetail(facts)};
       });
@@ -934,13 +991,16 @@ export function DirectorPanel() {
   const requestTitles = () =>
     task(async () => {
       if (scopeError) throw new Error(scopeError);
+      await guardRun([{role:'Titles',config}]);
       const text = titleBrief;
       setTitles(null);
       setConsent(false);
       const learned = sharePreferences ? buildLearnedPreferences() : '';
       const checks = await checkReadiness([config]);
       setReadiness(prev=>({...prev,...checks}));
-      if (readinessBlocked(checks[readinessKey(config)])) throw new Error(readinessDetail(checks[readinessKey(config)]));
+      const facts=checks[readinessKey(config)];
+      if (readinessBlocked(facts) || (priorSetup && (facts.configuration.state !== 'ready' || facts.credential.state !== 'ready' || facts.availability.state === 'blocked')))
+        throw new Error(readinessDetail(facts));
       if (useProject.getState().project !== project) throw new Error('Timeline changed during readiness check. No model request made.');
       const titleJob = {id:'director:' + crypto.randomUUID(), projectId:project.id, label:'Director titles & hooks'};
       publishJob({...titleJob,status:'running',detail:config.provider + ' / ' + config.model + ' · requesting text'});
@@ -1077,6 +1137,15 @@ export function DirectorPanel() {
       </div>
       <div className="director-layout">
         <div className="director-setup">
+          <ModelRouterPanel key={project.id} projectId={project.id} primary={config} saved={routes} active={runRoutes}
+            readiness={readiness} checking={checkingReadiness} working={working || busy}
+            frames={visionWillSend} limits={limits} usePlan={usePlan} draft={()=>void localDraft()}
+            restore={priorSetup ? ()=>{loadSetup(priorSetup);setPriorSetup(null);} : null}
+            changeLimits={next=>{
+              setConsent(false);
+              setLimits(next);
+              setRouteWarning(saveLimits(project.id,next) ? '' : 'Limits apply only to this session. Project preferences could not be saved.');
+            }}/>
           <div className="direction">
             <strong>Assistant editor · local</strong>
             <p>Draft a cut from the current scope or measure your footage locally.</p>
@@ -1184,6 +1253,7 @@ export function DirectorPanel() {
             </fieldset>
             <details>
               <summary>Project memory · {memory.references.length} references</summary>
+              <MemorySearch key={project.id} project={project} memory={memory} working={working || busy}/>
               <p>
                 Local to this project on this device. Last eight decisions inform preferences after repeated
                 choices.
@@ -1291,7 +1361,7 @@ export function DirectorPanel() {
                   </div>;
                 })}
                 <p>Maximum output token allowances combined: {tokenAllowance.toLocaleString()}.
-                  Input, reasoning, rate-limit retries and provider pricing can add cost. This is not a monetary cap.</p>
+                  Input, reasoning and provider pricing can add cost. This is not a monetary cap.</p>
               </details>
             )}
             <details>
@@ -1678,7 +1748,7 @@ export function DirectorPanel() {
                 />
               </label>
               <p>
-                No automatic provider fallback. One request at a time; one rate-limit retry. Pricing varies by
+                One request at a time. No automatic retry or provider fallback. Pricing varies by
                 model; the token cap is not a dollar-budget guarantee.
               </p>
             </fieldset>
@@ -1686,7 +1756,7 @@ export function DirectorPanel() {
               Continue to edit brief
             </button>
           </details>
-          {native && liveModel && scope.kind==='project' && (
+          {limits.calls > 0 && native && liveModel && scope.kind==='project' && (
             <LiveBrief
               key={JSON.stringify([liveModel, project.revision, includeContext && contextData])}
               config={{provider:'gemini',model:liveModel,endpoint:'',maxTokens:4096}}
@@ -1801,6 +1871,8 @@ export function DirectorPanel() {
                 preceding EDL (not available to preview yet). Titles use the selected setup model and no frames.
                 Project paths and unselected footage are not sent. Notes are user-entered; inspect them before sharing.</p>
             </details>
+            {editBlock && <p role="alert" className="director-notice">{editBlock} Check Model router.</p>}
+            {titleBlock && titleBlock!==editBlock && <p className="director-notice">Titles unavailable. {titleBlock}</p>}
             {requestCloud && (
               <label className="consent">
                 <input
@@ -1825,6 +1897,7 @@ export function DirectorPanel() {
                 !!briefError ||
                 checkingReadiness ||
                 knownBlocked ||
+                !!editBlock ||
                 !config.model ||
                 (runCloud && !consent) ||
                 !(instruction.trim() || goal.trim())
@@ -1839,7 +1912,7 @@ export function DirectorPanel() {
             </button>
             <button
               className="button secondary"
-              disabled={!native || working || busy || !!scopeError || checkingReadiness || readinessBlocked(currentReadiness(config)) || !config.model || (cloud && !consent)}
+              disabled={!native || working || busy || !!scopeError || checkingReadiness || readinessBlocked(currentReadiness(config)) || !!titleBlock || !config.model || (cloud && !consent)}
               onClick={() => void requestTitles()}
             >
               {working ? 'Working…' : 'Suggest titles & hooks'}

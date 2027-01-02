@@ -70,6 +70,14 @@ The Director crew uses correlated [local native IPC task acknowledgements](docs/
   in project files. Environment-variable fallback is supported for the
   main providers (see [Settings](#settings)).
 
+### Choosing an engine
+
+Open **AI Director → Model router** to choose the task and set the maximum external calls and total requested API output tokens per run. The defaults allow three calls and 24,576 output tokens, each pass capped by its own configuration. Local only blocks Director cloud edits and titles and hides Gemini Live. Other tools such as transcription have their own approval controls. Changing a limit resets approval. Input, reasoning and provider prices can affect the bill.
+
+**Check local tools** inspects available memory, Ollama on the default loopback port and the configured Whisper executable and model. It does not download models. Select **Use suggested route** to load the displayed models for this session, then review the recipients, opt into any frames again and approve the run. Restore the previous setup to return to manual assignments. A blocked or failed run stops without automatic retries or paid substitutions.
+
+**Project memory → Search this project** finds local notes, recent decisions, markers, source names, bins, references and visible caption text. Jump to a matching timeline item without widening the sharing scope. Search terms are transient.
+
 ### Transcription and analysis
 
 - **Silence detection** (50 ms RMS) and local Whisper transcription via

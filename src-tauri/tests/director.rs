@@ -720,7 +720,16 @@ fn ollama_propose_against_loopback_mock_returns_plan_and_edl() {
         "eval_count": 5
     })
     .to_string();
-    let (port, seen, handle) = start_mock(1, move |_target, _body| (200, chat.clone()));
+    let (port, seen, handle) = start_mock(2, move |target, _body| {
+        if target == "/api/tags" {
+            (
+                200,
+                json!({"models":[{"name":"llama3.3:70b","size":1234}]}).to_string(),
+            )
+        } else {
+            (200, chat.clone())
+        }
+    });
     let config = Config {
         provider: Provider::Ollama,
         model: "llama3.3:70b".into(),
@@ -745,15 +754,18 @@ fn ollama_propose_against_loopback_mock_returns_plan_and_edl() {
             },
         )
         .expect("ollama propose against the loopback mock must succeed");
-    assert_eq!(
-        handle.join().unwrap(),
-        1,
-        "mock must see exactly one request"
-    );
-    let (target, body) = seen.lock().unwrap().drain(..).next().unwrap();
+    assert_eq!(handle.join().unwrap(), 2);
+    let mut requests = seen.lock().unwrap();
+    assert_eq!(requests.remove(0), ("/api/tags".into(), String::new()));
+    assert_eq!(requests.len(), 1, "exactly one generation request");
+    let (target, body) = requests.remove(0);
     assert_eq!(target, "/api/chat");
     assert!(body.contains("\"model\":\"llama3.3:70b\""), "{body}");
     assert!(body.contains("\"stream\":false"), "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["keep_alive"],
+        0
+    );
     assert_eq!(result.edl.summary, "Trim the silence");
     assert_eq!(result.edl.operations.len(), 1);
     assert!(result.qa_dropped.is_empty());
@@ -1082,4 +1094,110 @@ fn readiness_reports_local_credential_facts_without_provider_request() {
             .state,
         ReadinessState::Blocked
     );
+}
+
+#[test]
+fn remote_ollama_alias_never_receives_the_catalog() {
+    let (_temp, p) = fixture();
+    let (port, seen, handle) =
+        start_mock(1, |_, _| {
+            (200,json!({"models":[
+        {"name":"local-looking:latest","remote_host":"https://example.invalid","size":12345}
+    ]}).to_string())
+        });
+    let config = Config {
+        provider: Provider::Ollama,
+        model: "local-looking".into(),
+        endpoint: format!("http://127.0.0.1:{port}/api/chat"),
+        max_tokens: 1024,
+    };
+    let result = Director::default().propose(
+        &Credentials::default(),
+        &p,
+        config,
+        "Private draft".into(),
+        false,
+        "titles",
+        None,
+        None,
+        VisionRequest {
+            reference_clips: None,
+            enabled: false,
+            clip_id: None,
+            scenes: vec![],
+        },
+    );
+    assert!(result.err().unwrap().contains("installed local"));
+    assert_eq!(handle.join().unwrap(), 1);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![("/api/tags".to_owned(), String::new())]
+    );
+}
+
+#[test]
+fn resource_scan_only_reports_local_chat_models_with_sizes() {
+    let (port, seen, handle) = start_mock(1, |_, _| {
+        (
+            200,
+            json!({"models":[
+                {"name":"qwen:4b","size":2400000000_u64},
+                {"name":"alias","remote_model":"deceptive"},
+                {"name":"qwen:4b-cloud","size":1234},
+                {"name":"abc:cloud","size":1234},
+                {"name":"embed-v2","size":444}
+            ]})
+            .to_string(),
+        )
+    });
+    let facts = director::resources::inspect(&format!("http://127.0.0.1:{port}/api/chat"));
+    assert_eq!(facts.models.len(), 1);
+    assert_eq!(facts.models[0].name, "qwen:4b");
+    assert_eq!(facts.models[0].bytes, 2400000000);
+    assert!(facts.error.is_none());
+    assert_eq!(handle.join().unwrap(), 1);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![("/api/tags".to_owned(), String::new())]
+    );
+}
+
+#[test]
+fn rate_limit_stops_after_one_generation_attempt() {
+    let (_temp, p) = fixture();
+    let (port, seen, handle) = start_mock(2, |path, _| {
+        if path == "/api/tags" {
+            (
+                200,
+                json!({"models":[{"name":"editor:latest","size":12345}]}).to_string(),
+            )
+        } else {
+            (429, "{}".to_string())
+        }
+    });
+    let config = Config {
+        provider: Provider::Ollama,
+        model: "editor".into(),
+        endpoint: format!("http://127.0.0.1:{port}/api/chat"),
+        max_tokens: 1024,
+    };
+    let error = Director::default()
+        .propose(
+            &Credentials::default(),
+            &p,
+            config,
+            "Suggest titles".into(),
+            false,
+            "titles",
+            None,
+            None,
+            VisionRequest::default(),
+        )
+        .err()
+        .unwrap();
+    assert!(error.contains("HTTP 429"), "{error}");
+    assert_eq!(handle.join().unwrap(), 2);
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls[0].0, "/api/tags");
+    assert_eq!(calls[1].0, "/api/chat");
 }

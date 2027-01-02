@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod resources;
+
 pub const PROMPT: &str = include_str!("director-v1.txt");
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -35,6 +37,9 @@ impl Config {
             || !(256..=8192).contains(&self.max_tokens)
         {
             return Err("Model and 256–8192 output tokens required".into());
+        }
+        if self.provider == Provider::Ollama && !resources::local_name(&self.model) {
+            return Err("Choose an installed local Ollama chat model. Cloud targets are not supported on local routes.".into());
         }
         let base = match self.provider {
             Provider::Openai if self.astra() => "https://api.openai.com/v1/responses".to_owned(),
@@ -534,8 +539,7 @@ pub fn filter_ollama_models(value: &Value) -> Vec<DirectorListedModel> {
                 .iter()
                 .filter_map(|item| {
                     let id = item["name"].as_str()?.to_string();
-                    let lower = id.to_lowercase();
-                    if NON_CHAT_MARKERS.iter().any(|m| lower.contains(m)) {
+                    if !resources::local_entry(item) {
                         return None;
                     }
                     // Local Ollama models report no vision capability,
@@ -1313,7 +1317,7 @@ pub fn request_body(config: &Config, prompt: &str) -> Value {
             json!({"system":[{"text":system}],"messages":[{"role":"user","content":[{"text":prompt}]}],"inferenceConfig":{"maxTokens":config.max_tokens}})
         }
         Provider::Ollama => {
-            json!({"model":config.model,"stream":false,"format":schema,"messages":[{"role":"system","content":system},{"role":"user","content":prompt}],"options":{"num_predict":config.max_tokens,"num_ctx":32768}})
+            json!({"model":config.model,"stream":false,"keep_alive":0,"format":schema,"messages":[{"role":"system","content":system},{"role":"user","content":prompt}],"options":{"num_predict":config.max_tokens,"num_ctx":32768}})
         }
         _ => {
             json!({"model":config.model,"max_tokens":config.max_tokens,"response_format":{"type":"json_object"},"messages":[{"role":"system","content":system},{"role":"user","content":prompt}]})
@@ -1340,7 +1344,7 @@ pub fn titles_body(config: &Config, prompt: &str) -> Value {
             json!({"system":[{"text":TITLES_SYSTEM}],"messages":[{"role":"user","content":[{"text":prompt}]}],"inferenceConfig":{"maxTokens":config.max_tokens}})
         }
         Provider::Ollama => {
-            json!({"model":config.model,"stream":false,"messages":[{"role":"system","content":TITLES_SYSTEM},{"role":"user","content":prompt}],"options":{"num_predict":config.max_tokens,"num_ctx":32768}})
+            json!({"model":config.model,"stream":false,"keep_alive":0,"messages":[{"role":"system","content":TITLES_SYSTEM},{"role":"user","content":prompt}],"options":{"num_predict":config.max_tokens,"num_ctx":32768}})
         }
         _ => {
             json!({"model":config.model,"max_tokens":config.max_tokens,"messages":[{"role":"system","content":TITLES_SYSTEM},{"role":"user","content":prompt}]})
@@ -1509,33 +1513,26 @@ impl Director {
             builder
         };
         let client = builder.build().map_err(|_| "HTTP client unavailable")?;
-        let mut response = None;
-        for attempt in 0..2 {
-            let mut request = client.post(url.clone()).json(&body);
-            request = match config.provider {
-                Provider::Claude => request
-                    .header("x-api-key", key.as_str())
-                    .header("anthropic-version", "2023-06-01"),
-                Provider::Gemini => request.header("x-goog-api-key", key.as_str()),
-                Provider::Ollama => request,
-                _ => request.bearer_auth(key.as_str()),
-            };
-            let result = request
-                .send()
-                .map_err(|_| "Provider connection failed or timed out; no edit applied")?;
-            if attempt == 0 && result.status().as_u16() == 429 {
-                std::thread::sleep(Duration::from_secs(2));
-                continue;
-            }
-            if !result.status().is_success() {
-                return Err(format!("Provider HTTP {}. Check credentials, model, quota and endpoint; no edit applied.", result.status().as_u16()));
-            }
-            response = Some(result);
-            break;
+        if config.provider == Provider::Ollama {
+            resources::require_installed(&config.endpoint, &config.model)?;
+        }
+        let mut request = client.post(url).json(&body);
+        request = match config.provider {
+            Provider::Claude => request
+                .header("x-api-key", key.as_str())
+                .header("anthropic-version", "2023-06-01"),
+            Provider::Gemini => request.header("x-goog-api-key", key.as_str()),
+            Provider::Ollama => request,
+            _ => request.bearer_auth(key.as_str()),
+        };
+        let result = request
+            .send()
+            .map_err(|_| "Provider connection failed or timed out; no edit applied")?;
+        if !result.status().is_success() {
+            return Err(format!("Provider HTTP {}. Check credentials, model, quota and endpoint. No automatic retry or edit.", result.status().as_u16()));
         }
         let mut bytes = Vec::new();
-        response
-            .ok_or("Provider rate limited")?
+        result
             .take(262145)
             .read_to_end(&mut bytes)
             .map_err(|_| "Provider response interrupted")?;

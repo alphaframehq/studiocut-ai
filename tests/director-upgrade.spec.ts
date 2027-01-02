@@ -75,6 +75,9 @@ async function native(page: Page) {
         if (cmd === 'media_preview') return { thumbnail: null, peaks: [] };
         if (cmd === 'choose_export_path') return '/out.mov';
         if (cmd === 'gemini_live_token') return 'mock-session';
+        if (cmd === 'director_resources') {
+          return {availableMib:w.availableMib??8192,models:[{name:'qwen3:1.7b',bytes:1400000000}],error:null};
+        }
         if (cmd === 'director_readiness') {
           const model = args.config.model;
           const blocked = w.missingModels?.includes(model);
@@ -514,4 +517,104 @@ test('scene source catalog and exact assembly respect scope and shared-reference
     {type:'insert',trackId:track,clip:{id:crypto.randomUUID(),assetId:created,start:0,sourceIn:0,duration:31,linkId:null}},
   ]};
   expect(()=>validateScopedProposal(p,scopedProject(p,scope),newScene)).not.toThrow();
+});
+
+test('router recommends a mixed crew, rechecks RAM and requires approval without changing saved assignments',async({page})=>{
+  await native(page);
+  await page.getByRole('link',{name:'AI Director'}).click();
+  await page.getByLabel('Editing goal').fill('Keep the reaction shot');
+  const external = page.getByLabel(/I approve sending/);
+  await external.check();
+  const router=page.locator('details.model-router');
+  await router.locator('summary').click();
+  await router.getByLabel('Editing task').selectOption('crew');
+  await router.getByLabel('API calls per run').selectOption('1');
+  await expect(external).not.toBeChecked();
+  await router.getByLabel('API output tokens').selectOption('2048');
+  await expect(external).toHaveCount(0);
+  await expect(button(page,'Use suggested route')).toBeDisabled();
+  await button(page,'Check local tools').click();
+  await expect(router).toContainText('1 estimated to fit');
+  await button(page,'Use suggested route').click();
+  await expect(page.getByTestId('crew-Sound & color')).toContainText('qwen3:1.7b');
+  await expect(external).not.toBeChecked();
+  await expect(button(page,'Run three passes')).toBeDisabled();
+  await external.check();
+  await page.evaluate(()=>{(window as any).availableMib=1200;});
+  await button(page,'Run three passes').click();
+  await expect(page.getByRole('alert').filter({hasText:/RAM has changed/})).toBeVisible();
+  await expect(external).not.toBeChecked();
+  const requests=()=>page.evaluate(()=>(window as any).calls.filter((c:any)=>c.cmd==='director_propose'));
+  expect(await requests()).toHaveLength(0);
+  await page.evaluate(()=>{(window as any).availableMib=8192;});
+  await button(page,'Check local tools').click();
+  await external.check();
+  await button(page,'Run three passes').click();
+  await expect(page.getByRole('heading',{name:'Pass 3'})).toBeVisible();
+  expect((await requests()).map((x:any)=>[x.args.config.provider,x.args.config.maxTokens]))
+    .toEqual([['gemini',2048],['ollama',4096],['ollama',4096]]);
+  expect(await page.evaluate(()=>Object.keys(localStorage).filter(k=>k.includes('crew.routes')))).toEqual([]);
+  await button(page,'Restore previous setup').click();
+  await expect(page.getByLabel(/Three passes/)).not.toBeChecked();
+  await expect(button(page,'Generate edit proposal')).toBeDisabled();
+});
+
+test('project local-only mode blocks manual cloud edits and titles, allows Ollama, and never uploads dialogue',async({page})=>{
+  await native(page);
+  await page.getByRole('link',{name:'AI Director'}).click();
+  await page.getByLabel('Editing goal').fill('Keep it short');
+  const router=page.locator('.model-router');
+  await router.locator('summary').click();
+  await router.getByLabel('API calls per run').selectOption('0');
+  await expect(button(page,'Generate edit proposal')).toBeDisabled();
+  await expect(button(page,'Suggest titles & hooks')).toBeDisabled();
+  await expect(page.getByLabel(/I approve sending/)).toHaveCount(0);
+  await button(page,'Check local tools').click();
+  await button(page,'Use suggested route').click();
+  await button(page,'Generate edit proposal').click();
+  await expect(page.getByRole('heading',{name:'Pass 1'})).toBeVisible();
+  await router.getByLabel('Editing task').selectOption('dialogue');
+  await router.getByText('Open dialogue analysis').click();
+  await expect(page).toHaveURL(/edit\?panel=analysis/);
+  const calls = await page.evaluate(()=>(window as any).calls.filter((c:any)=>['director_propose','transcribe_clip'].includes(c.cmd)));
+  expect(calls).toHaveLength(1);
+  expect(calls[0].args.config.provider).toBe('ollama');
+  expect(calls[0].args.consent).toBe(false);
+  await page.reload();
+  await button(page,'Open project').click();
+  await page.getByRole('link',{name:'AI Director'}).click();
+  await router.locator('summary').click();
+  await expect(router.getByLabel('API calls per run')).toHaveValue('0');
+  await expect(button(page,'Suggest titles & hooks')).toBeDisabled();
+});
+
+test('search jumps to the active project clip and keeps context private', async ({page})=>{
+  await native(page);
+  await button(page,'Append to timeline').click();
+  await page.getByRole('link',{name:'AI Director'}).click();
+  await page.getByText(/Project memory ·/).click();
+  await page.getByLabel('Director notes').fill('अगला दृश्य · Hold for dialogue');
+  const search=page.getByLabel('Search this project');
+  await search.fill('अगला');
+  await expect(page.locator('.memory-search')).toContainText('1 match');
+  await search.fill('TAKE.mov');
+  await page.locator('.memory-search button').first().click();
+  await button(page,'Pin selected clip').click();
+  await search.fill('Reference');
+  await expect(page.locator('.memory-search')).toContainText('take.mov');
+  await expect(page.getByLabel(/Include notes/)).not.toBeChecked();
+  expect(await page.evaluate(()=>(window as any).calls.filter((c:any)=>c.cmd==='director_propose'))).toEqual([]);
+});
+
+test('memory search respects caption trims and excludes source paths', async()=>{
+  const {memoryIndex,locateMatch}=await import('../src/MemorySearch');
+  const index=memoryIndex({...project,tracks:[{name:'CC',kind:'caption',clips:[{
+    assetId:project.assets[0].id,id:'cap',start:100,sourceIn:20,duration:50,caption:{words:[
+      {text:'hidden',start:0,end:20},{text:'visible',start:27,end:39},{text:'दृश्य',start:42,end:59},{text:'later',start:70,end:84}
+    ]}
+  }]}]} as any,{notes:'',references:[],decisions:[]});
+  expect(index).toHaveLength(1);
+  expect(index[0]).toMatchObject({kind:'Dialogue',text:'visible दृश्य',frame:107});
+  expect(locateMatch(index[0],'दृश्य').frame).toBe(122);
+  expect(JSON.stringify(index)).not.toContain('/media/');
 });

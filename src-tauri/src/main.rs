@@ -191,6 +191,18 @@ async fn director_credential(
     .map_err(|_| "Credential task failed".to_string())?
 }
 
+/// User-triggered discovery. No keys, prompt, files or project fields.
+#[tauri::command]
+async fn director_resources(
+    endpoint: String,
+) -> Result<studiocut_ai::director::resources::Resources, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        studiocut_ai::director::resources::inspect(&endpoint)
+    })
+    .await
+    .map_err(|_| "Local inventory task failed".to_string())
+}
+
 /// Local-only inspection: no network, provider generation, media or keys are sent.
 #[tauri::command]
 async fn director_readiness(
@@ -1781,6 +1793,7 @@ fn main() {
             gemini_live_token,
             director_credential,
             director_readiness,
+            director_resources,
             director_propose,
             crew_stop,
             measure_loudness,
