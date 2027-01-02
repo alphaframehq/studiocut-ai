@@ -10,7 +10,7 @@ import {
 
 export type Limits = { calls: number; tokens: number };
 export type Task = 'director' | 'crew' | 'titles' | 'assembly' | 'dialogue';
-export type Installed = { name: string; bytes: number };
+export type Installed = { name: string; bytes: number; parameterSize?: string | null };
 export type Inventory = { availableMib: number | null; models: Installed[]; error: string | null };
 export type Row = { role: string; config: DirectorConfig };
 export type Options = {
@@ -94,6 +94,14 @@ export function fits(inv: Inventory, model: Installed) {
   );
 }
 
+// Routing heuristic only. Manual selection remains available for custom models.
+export function titlesOnly(model: Installed) {
+  const size = model.parameterSize?.match(/^(\d+(?:\.\d+)?)\s*([mb])$/i)
+    ?? model.name.match(/:(\d+(?:\.\d+)?)([mb])(?:-|$)/i);
+  if (!size) return false;
+  return Number(size[1]) < (size[2].toLowerCase() === 'm' ? 1000 : 1);
+}
+
 export function recommend(o: Options): Suggestion {
   const none = (reason: string) => ({ rows: [], reason });
   if (o.task === 'assembly') return none('Use the local assembly engine. No model or API call needed.');
@@ -115,7 +123,10 @@ export function recommend(o: Options): Suggestion {
       (!visual || (f.acceptsFrames && modelSupportsVision(c.provider, c.model)))
     );
   };
-  const local = o.inventory?.models.filter((m) => fits(o.inventory!, m)).sort((a, b) => a.bytes - b.bytes)[0];
+  const candidates = o.inventory?.models.filter((m) => fits(o.inventory!, m)) ?? [];
+  const local = candidates
+    .filter((m) => o.task === 'titles' || !titlesOnly(m))
+    .sort((a, b) => a.bytes - b.bytes)[0];
   const canUseLocal = !!local;
   const roles = o.task === 'crew' ? [...roleNames] : ([o.task === 'titles' ? 'Titles' : 'Director'] as const);
   const rows: Row[] = [];
@@ -142,6 +153,10 @@ export function recommend(o: Options): Suggestion {
       return none(
         'Sampled frames need a configured vision API and one allowed call. Disable frames to use local text.',
       );
+    } else if (!local && candidates.length) {
+      return none(
+        'The models that fit are suggested for titles only. Choose a larger edit model, an allowed API route or local assembly.',
+      );
     } else {
       return none(
         !o.limits.calls
@@ -160,7 +175,7 @@ export function recommend(o: Options): Suggestion {
       external === rows.length
         ? 'Configured API for the requested work. Account access and price need provider confirmation.'
         : external
-          ? 'Picture uses the API. Text-only passes use the smallest fitting local model.'
-          : 'Text and metadata only. The smallest fitting local model handles this task.',
+          ? 'Picture uses the API. Text-only passes use the smallest eligible local model.'
+          : 'Text and metadata only. The smallest eligible local model handles this task.',
   };
 }

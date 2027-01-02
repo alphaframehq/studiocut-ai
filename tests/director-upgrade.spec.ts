@@ -519,6 +519,27 @@ test('scene source catalog and exact assembly respect scope and shared-reference
   expect(()=>validateScopedProposal(p,scopedProject(p,scope),newScene)).not.toThrow();
 });
 
+test('loading and restoring a vision route retains pinned-only scope and clears approval', async ({page}) => {
+  await native(page);
+  await page.getByRole('link',{name:'AI Director'}).click();
+  const frames=page.getByLabel(/Include video frames/);
+  const pins=page.getByLabel(/Only pinned shots/);
+  await frames.check();
+  await pins.check();
+  await page.getByLabel(/I approve sending/).check();
+  const router=page.locator('details.model-router');
+  await router.locator('summary').click();
+  await router.getByLabel('Editing task').selectOption('crew');
+  await button(page,'Use suggested route').click();
+  await expect(frames).toBeChecked();
+  await expect(pins).toBeChecked();
+  await expect(page.getByLabel(/I approve sending/)).not.toBeChecked();
+  await button(page,'Restore previous setup').click();
+  await expect(frames).toBeChecked();
+  await expect(pins).toBeChecked();
+  expect(await page.evaluate(()=>(window as any).calls.filter((c:any)=>c.cmd==='director_propose'))).toHaveLength(0);
+});
+
 test('router recommends a mixed crew, rechecks RAM and requires approval without changing saved assignments',async({page})=>{
   await native(page);
   await page.getByRole('link',{name:'AI Director'}).click();

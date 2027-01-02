@@ -7,6 +7,7 @@ import {
   fits,
   localEndpoint,
   recommend,
+  titlesOnly,
   usage,
   type Inventory,
   type Limits,
@@ -160,9 +161,12 @@ export function ModelRouterPanel(props: Props) {
                 (models?.length ? models.length + ' estimated to fit' : 'no local model fits')}
             </p>
             <p>
-              Estimate reserves 2 GiB plus twice the model file size. GPU memory is unverified. Use a trusted
-              local-only server.
+              RAM estimates reserve 2 GiB plus twice the model file size. GPU memory is unverified.
+              Use a trusted local-only server.
             </p>
+            {models?.some(titlesOnly) && (
+              <p>Models below 1B parameters are suggested for titles only.</p>
+            )}
           </div>
         )}
         <div className="router-plan" aria-live="polite">

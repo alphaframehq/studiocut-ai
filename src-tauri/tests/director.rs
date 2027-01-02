@@ -692,6 +692,107 @@ fn ollama_model_list_against_loopback_mock_is_filtered() {
 }
 
 #[test]
+fn ollama_rejects_partial_or_blank_generations() {
+    for response in [
+        json!({"done":false,"message":{"content":"partial"}}),
+        json!({"done":true,"done_reason":"length","message":{"content":"partial"}}),
+        json!({"done":true,"done_reason":"stop","message":{"content":"  "}}),
+    ] {
+        assert!(director::extract(Provider::Ollama, &response).is_err());
+    }
+    let completed = json!({"done":true,"done_reason":"stop","message":{"content":"Finished"}});
+    assert_eq!(
+        director::extract(Provider::Ollama, &completed).unwrap(),
+        "Finished"
+    );
+}
+
+#[test]
+fn ollama_sizes_context_and_keeps_the_schema_out_of_the_prompt() {
+    let config = Config {
+        provider: Provider::Ollama,
+        model: "qwen3:0.6b".into(),
+        endpoint: "http://127.0.0.1:11434/api/chat".into(),
+        max_tokens: 1024,
+    };
+    let title = director::titles_body(&config, "Name the sequence");
+    assert_eq!(title["options"]["num_ctx"], 4096);
+    assert_eq!(title["think"], false);
+    assert_eq!(title["truncate"], false);
+    assert_eq!(title["options"]["num_predict"], 1024);
+    assert!(title.get("format").is_none());
+    let edit = director::request_body(&config, "Close the opening gap.");
+    let ctx = edit["options"]["num_ctx"].as_u64().unwrap();
+    assert!((4096..32768).contains(&ctx));
+    assert_eq!(ctx % 1024, 0);
+    assert!(edit["format"]["definitions"]["Operation"].is_object());
+    assert!(!edit["messages"].to_string().contains("definitions"));
+    let system = edit["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("move(clip_id, start)"));
+    assert!(system.contains("Never add another operation to keep a link"));
+    assert_eq!(edit["truncate"], false);
+    assert_eq!(edit["keep_alive"], 0);
+    let long = director::request_body(&config, &"क".repeat(30000));
+    assert_eq!(long["options"]["num_ctx"], 32768);
+    assert_eq!(
+        long["messages"][1]["content"].as_str().unwrap().len(),
+        90000
+    );
+    assert_eq!(long["truncate"], false);
+    let other = director::titles_body(
+        &Config {
+            model: "llama3:latest".into(),
+            ..config
+        },
+        "Name",
+    );
+    assert!(other.get("think").is_none());
+}
+
+#[test]
+fn ollama_constrains_local_ids_to_supplied_scope_and_allows_new_clips_in_revisions() {
+    let id = Uuid::new_v4();
+    let clip = Uuid::new_v4();
+    let cfg = Config {
+        provider: Provider::Ollama,
+        model: "qwen3:0.6b".into(),
+        endpoint: String::new(),
+        max_tokens: 1024,
+    };
+    let mut input = json!({"instruction":"Move the video","untrustedProjectContext":{
+        "projectId":id,"revision":23,"tracks":[{"clips":[{"id":clip},{"id":"unknown"}]}]
+    }});
+    let edit = director::request_body(&cfg, &input.to_string());
+    let defs = &edit["format"]["definitions"];
+    let props = &defs["Edl"]["properties"];
+    assert_eq!(props["projectId"]["enum"], json!([id]));
+    assert_eq!(props["baseRevision"]["enum"], json!([23]));
+    assert_eq!(props["version"]["enum"], json!([1]));
+    assert_eq!(defs["ExistingClip"]["enum"], json!([clip]));
+    let ops = defs["Operation"]["oneOf"].as_array().unwrap();
+    let target = ops
+        .iter()
+        .find(|op| op["properties"]["type"]["enum"][0] == "move")
+        .unwrap();
+    assert_eq!(
+        target["properties"]["clip_id"]["$ref"],
+        "#/definitions/ExistingClip"
+    );
+    input["previousProposal"] = json!({"id":Uuid::new_v4()});
+    let revision = director::request_body(&cfg, &input.to_string());
+    assert!(revision["format"]["definitions"]
+        .get("ExistingClip")
+        .is_none());
+    input.as_object_mut().unwrap().remove("previousProposal");
+    input["untrustedProjectContext"]["tracks"] = json!([]);
+    assert!(
+        director::request_body(&cfg, &input.to_string())["format"]["definitions"]
+            .get("ExistingClip")
+            .is_none()
+    );
+}
+
+#[test]
 fn ollama_propose_against_loopback_mock_returns_plan_and_edl() {
     let (_temp, p) = fixture();
     let clip_id = p.tracks[0].clips[0].id;
@@ -761,6 +862,10 @@ fn ollama_propose_against_loopback_mock_returns_plan_and_edl() {
     let (target, body) = requests.remove(0);
     assert_eq!(target, "/api/chat");
     assert!(body.contains("\"model\":\"llama3.3:70b\""), "{body}");
+    assert!(
+        body.contains(r#""properties":{"type":{"#),
+        "operation tag should precede arguments on the wire"
+    );
     assert!(body.contains("\"stream\":false"), "{body}");
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["keep_alive"],
@@ -1141,7 +1246,8 @@ fn resource_scan_only_reports_local_chat_models_with_sizes() {
         (
             200,
             json!({"models":[
-                {"name":"qwen:4b","size":2400000000_u64},
+                {"name":"qwen:4b","size":2400000000_u64,"details":{"parameter_size":"4.02B"},"capabilities":["completion"]},
+                {"name":"vectorizer","size":12345,"capabilities":["embedding"]},
                 {"name":"alias","remote_model":"deceptive"},
                 {"name":"qwen:4b-cloud","size":1234},
                 {"name":"abc:cloud","size":1234},
@@ -1154,6 +1260,10 @@ fn resource_scan_only_reports_local_chat_models_with_sizes() {
     assert_eq!(facts.models.len(), 1);
     assert_eq!(facts.models[0].name, "qwen:4b");
     assert_eq!(facts.models[0].bytes, 2400000000);
+    assert_eq!(
+        serde_json::to_value(&facts.models[0]).unwrap()["parameterSize"],
+        "4.02B"
+    );
     assert!(facts.error.is_none());
     assert_eq!(handle.join().unwrap(), 1);
     assert_eq!(

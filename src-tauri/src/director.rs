@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod ollama;
 pub mod resources;
 
 pub const PROMPT: &str = include_str!("director-v1.txt");
@@ -1296,6 +1297,9 @@ impl Drop for Guard<'_> {
 
 pub fn request_body(config: &Config, prompt: &str) -> Value {
     let schema = schemars::schema_for!(ProposalResponse);
+    if config.provider == Provider::Ollama {
+        return ollama::edit(config, prompt, json!(schema));
+    }
     let system = format!(
         "{PROMPT}\nEDL JSON schema: {}",
         serde_json::to_string(&schema).unwrap()
@@ -1315,9 +1319,6 @@ pub fn request_body(config: &Config, prompt: &str) -> Value {
         }
         Provider::Bedrock => {
             json!({"system":[{"text":system}],"messages":[{"role":"user","content":[{"text":prompt}]}],"inferenceConfig":{"maxTokens":config.max_tokens}})
-        }
-        Provider::Ollama => {
-            json!({"model":config.model,"stream":false,"keep_alive":0,"format":schema,"messages":[{"role":"system","content":system},{"role":"user","content":prompt}],"options":{"num_predict":config.max_tokens,"num_ctx":32768}})
         }
         _ => {
             json!({"model":config.model,"max_tokens":config.max_tokens,"response_format":{"type":"json_object"},"messages":[{"role":"system","content":system},{"role":"user","content":prompt}]})
@@ -1343,15 +1344,31 @@ pub fn titles_body(config: &Config, prompt: &str) -> Value {
         Provider::Bedrock => {
             json!({"system":[{"text":TITLES_SYSTEM}],"messages":[{"role":"user","content":[{"text":prompt}]}],"inferenceConfig":{"maxTokens":config.max_tokens}})
         }
-        Provider::Ollama => {
-            json!({"model":config.model,"stream":false,"keep_alive":0,"messages":[{"role":"system","content":TITLES_SYSTEM},{"role":"user","content":prompt}],"options":{"num_predict":config.max_tokens,"num_ctx":32768}})
-        }
+        Provider::Ollama => ollama::body(config, prompt, TITLES_SYSTEM),
         _ => {
             json!({"model":config.model,"max_tokens":config.max_tokens,"messages":[{"role":"system","content":TITLES_SYSTEM},{"role":"user","content":prompt}]})
         }
     }
 }
 pub fn extract(provider: Provider, value: &Value) -> Result<String, String> {
+    if provider == Provider::Ollama {
+        if value["done"] == false || value["done_reason"] == "length" {
+            return Err(
+                "Ollama stopped before finishing. Shorten the request or raise the output limit."
+                    .into(),
+            );
+        }
+        if value["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+        {
+            return Err(
+                "Ollama returned no proposal. Check model compatibility and output limits.".into(),
+            );
+        }
+    }
     if provider == Provider::Openai && value.get("output").is_some() {
         if value["status"] != "completed" {
             return Err("Astra response incomplete. Shorten the brief or reduce the scope.".into());
@@ -1516,7 +1533,12 @@ impl Director {
         if config.provider == Provider::Ollama {
             resources::require_installed(&config.endpoint, &config.model)?;
         }
-        let mut request = client.post(url).json(&body);
+        let post = client.post(url);
+        let mut request = if config.provider == Provider::Ollama {
+            post.json(&ollama::TypeFirst(&body))
+        } else {
+            post.json(&body)
+        };
         request = match config.provider {
             Provider::Claude => request
                 .header("x-api-key", key.as_str())

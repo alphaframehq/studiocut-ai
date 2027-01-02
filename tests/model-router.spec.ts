@@ -61,3 +61,19 @@ test('unknown setup, cloud aliases, resource pressure and invalid caps never pro
     'ollama',
   );
 });
+
+test('sub-billion models serve titles while the router keeps them out of edit passes', () => {
+  const tiny = { name: 'writer:latest', bytes: 522_653_767, parameterSize: '751.63M' };
+  const setup = {
+    ...base,
+    limits: { calls: 0, tokens: 2048 },
+    inventory: { ...inventory, models: [tiny, ...inventory.models] },
+  };
+  expect(recommend({ ...setup, task: 'titles' }).rows[0].config.model).toBe(tiny.name);
+  expect(recommend(setup).rows.map((row) => row.config.model)).toEqual(Array(3).fill('qwen3:1.7b'));
+  for (const model of [tiny, { name: 'qwen3:0.6b', bytes: tiny.bytes }]) {
+    const only = { ...setup, inventory: { ...inventory, models: [model] } };
+    expect(recommend(only).rows).toHaveLength(0);
+    expect(recommend(only).reason).toMatch(/titles/i);
+  }
+});

@@ -5,9 +5,11 @@ use serde_json::Value;
 use std::{io::Read, time::Duration};
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Installed {
     pub name: String,
     pub bytes: u64,
+    pub parameter_size: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -34,7 +36,11 @@ pub(super) fn local_entry(item: &Value) -> bool {
     let Some(name) = item["name"].as_str() else {
         return false;
     };
+    // Older daemons omit capabilities. Explicit embedding-only entries are unusable for chat.
     local_name(name)
+        && item["capabilities"]
+            .as_array()
+            .map_or(true, |caps| caps.iter().any(|cap| cap == "completion"))
         && ["remote_model", "remote_host"]
             .iter()
             .all(|key| item[*key].is_null() || item[*key].as_str() == Some(""))
@@ -79,6 +85,10 @@ fn inventory(endpoint: &str) -> Result<Vec<Installed>, String> {
             (bytes > 0).then(|| Installed {
                 name: entry["name"].as_str().unwrap().to_owned(),
                 bytes,
+                parameter_size: entry["details"]["parameter_size"]
+                    .as_str()
+                    .filter(|s| s.len() <= 24)
+                    .map(str::to_owned),
             })
         })
         .collect();

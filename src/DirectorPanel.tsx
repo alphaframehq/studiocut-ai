@@ -1,6 +1,6 @@
 import { useShallow } from 'zustand/react/shallow';
 import { ModelRouterPanel, inspectLocal } from './ModelRouterPanel';
-import { budgetError, fits, localEndpoint, readLimits, saveLimits, type Row } from './modelRouter';
+import { budgetError, fits, localEndpoint, readLimits, saveLimits, titlesOnly, type Row } from './modelRouter';
 import { MemorySearch } from './MemorySearch';
 import { DirectionFile } from './DirectionFile';
 import { scenesFromMarkers } from './sequence';
@@ -126,6 +126,14 @@ function mapPlanPace(paceText: string): 'preserve' | 'tight' | 'documentary' | '
   return 'preserve';
 }
 
+type RouterSetup = {
+  config: Config;
+  routes: RoleRoutes;
+  crew: boolean;
+  visionEnabled: boolean;
+  pinsOnly: boolean;
+};
+
 export function DirectorPanel() {
   const { project, busy, applyEdl, selected } = useProject(useShallow(({ frame: _frame, ...rest }) => rest));
   const [memory, setMemory] = useState(() => readMemory(project?.id ?? ''));
@@ -154,7 +162,7 @@ export function DirectorPanel() {
   }
   const [routes, setRoutes] = useState<RoleRoutes>(() => readRoutes(project?.id ?? ''));
   const [limits, setLimits] = useState(() => readLimits(project?.id ?? ''));
-  const [priorSetup, setPriorSetup] = useState<{config:Config; routes:RoleRoutes; crew:boolean} | null>(null);
+  const [priorSetup, setPriorSetup] = useState<RouterSetup | null>(null);
   const [monitor, setMonitor] = useState<MonitorRow[] | null>(null);
   const [routeWarning, setRouteWarning] = useState('');
   const [checkpoint, setCheckpoint] = useState<CrewCheckpoint | null>(() => project ? readCheckpoint(project) : null);
@@ -654,7 +662,7 @@ export function DirectorPanel() {
   const editBlock = budgetError(runRoutes,limits);
   const titleBlock = budgetError([{role:'Titles',config}],limits);
   const requestCloud = (cloud && !titleBlock) || (runCloud && !editBlock);
-  function loadSetup(next: {config: Config; routes: RoleRoutes; crew:boolean}) {
+  function loadSetup(next: RouterSetup) {
     modelRequest.current++;
     setConfig({...next.config});
     setCrew(next.crew);
@@ -671,8 +679,8 @@ export function DirectorPanel() {
     if (key.current) key.current.value='';
     setConsent(false);
     setMonitor(null);
-    setVisionEnabled(false);
-    setPinsOnly(false);
+    setVisionEnabled(next.visionEnabled);
+    setPinsOnly(next.pinsOnly);
     setVisionPreview('');
     setError('');
     setStatus('');
@@ -680,10 +688,16 @@ export function DirectorPanel() {
   }
   function usePlan(rows:Row[]) {
     if (working || !rows.length || budgetError(rows,limits)) return;
-    if (!priorSetup) setPriorSetup({config,routes,crew});
+    if (!priorSetup) setPriorSetup({config,routes,crew,visionEnabled,pinsOnly});
     const group = rows.length === roleNames.length;
     const proposed = group ? Object.fromEntries(rows.map(r=>[r.role,r.config])) : routes;
-    loadSetup({config:rows[0].config, routes:proposed, crew:group});
+    loadSetup({
+      config: rows[0].config,
+      routes: proposed,
+      crew: group,
+      visionEnabled: rows[0].role !== 'Titles' && visionWillSend,
+      pinsOnly,
+    });
   }
   async function guardRun(rows:Row[]) {
     const problem = budgetError(rows,limits);
@@ -694,8 +708,13 @@ export function DirectorPanel() {
     if (priorSetup && locals.length) {
       setConsent(false);
       const facts = await inspectLocal();
-      if (locals.some(row=>!facts.models.some(m=>m.name===row.config.model && fits(facts,m))))
-        throw new Error('Local model unavailable or RAM has changed. Check local tools again. No generation started.');
+      for (const row of locals) {
+        const model = facts.models.find(m => m.name === row.config.model);
+        if (!model || !fits(facts, model))
+          throw new Error('Local model unavailable or RAM has changed. Check local tools again. No generation started.');
+        if (row.role !== 'Titles' && titlesOnly(model))
+          throw new Error('This suggested model is for titles only. Choose an edit route before generating.');
+      }
     }
     if (stop.current || useProject.getState().project !== project)
       throw new Error('Project changed before dispatch. No generation started.');
